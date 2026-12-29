@@ -2,10 +2,12 @@
 
 import io
 import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import yaml
 
 from mcp_atlassian.utils.oauth_setup import (
     CallbackHandler,
@@ -77,6 +79,125 @@ class TestCallbackHandlerXssRegression:
             "attacker-controlled callback message must be HTML-escaped, "
             "not reflected as raw executable markup"
         )
+
+
+def _make_handler(path: str) -> CallbackHandler:
+    """Build a CallbackHandler for ``path`` without a real socket."""
+    handler = CallbackHandler.__new__(CallbackHandler)
+    handler.path = path
+    handler.wfile = io.BytesIO()
+    handler.send_response = MagicMock()
+    handler.send_header = MagicMock()
+    handler.end_headers = MagicMock()
+    return handler
+
+
+class TestCallbackHandlerStateBinding:
+    """Callbacks that do not carry the running flow's state are ignored."""
+
+    @pytest.fixture(autouse=True)
+    def reset_oauth_state(self):
+        import mcp_atlassian.utils.oauth_setup as oauth_module
+
+        oauth_module.authorization_code = None
+        oauth_module.authorization_state = None
+        oauth_module.callback_received = False
+        oauth_module.callback_error = None
+        oauth_module.expected_state = "expected-state"
+        yield
+        oauth_module.expected_state = None
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/callback?code=attacker-code&state=wrong",
+            "/callback?code=attacker-code",
+            "/callback?error=access_denied&state=wrong",
+            "/callback?error=access_denied",
+        ],
+    )
+    def test_callback_without_matching_state_is_ignored(self, path) -> None:
+        import mcp_atlassian.utils.oauth_setup as oauth_module
+
+        handler = _make_handler(path)
+        handler.do_GET()
+
+        handler.send_response.assert_called_once_with(400)
+        assert oauth_module.callback_received is False
+        assert oauth_module.authorization_code is None
+        assert oauth_module.callback_error is None
+
+    def test_callback_with_matching_state_is_recorded(self) -> None:
+        import mcp_atlassian.utils.oauth_setup as oauth_module
+
+        handler = _make_handler("/callback?code=real-code&state=expected-state")
+        handler.do_GET()
+
+        handler.send_response.assert_called_once_with(200)
+        assert oauth_module.callback_received is True
+        assert oauth_module.authorization_code == "real-code"
+        assert oauth_module.authorization_state == "expected-state"
+
+    def test_callback_is_ignored_when_no_flow_is_running(self) -> None:
+        import mcp_atlassian.utils.oauth_setup as oauth_module
+
+        oauth_module.expected_state = None
+        handler = _make_handler("/callback?code=real-code&state=expected-state")
+        handler.do_GET()
+
+        assert oauth_module.callback_received is False
+
+
+class TestCallbackServerBinding:
+    """The callback server listens on loopback only."""
+
+    @pytest.mark.usefixtures("loopback_server")
+    def test_start_callback_server_binds_loopback(self) -> None:
+        from mcp_atlassian.utils import oauth_setup
+
+        httpd = oauth_setup.start_callback_server(0)
+        try:
+            assert httpd.server_address[0] == "127.0.0.1"
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+class TestAuthorizationUrlLogging:
+    """The authorization URL carries the CSRF state and stays out of logs."""
+
+    def test_run_oauth_flow_logs_authorization_url_without_query(
+        self, caplog, capsys
+    ) -> None:
+        import mcp_atlassian.utils.oauth_setup as oauth_module
+
+        auth_url = "https://auth.atlassian.com/authorize?client_id=c&state=SECRET-STATE"
+        with (
+            patch("mcp_atlassian.utils.oauth_setup.OAuthConfig") as mock_config,
+            patch("mcp_atlassian.utils.oauth_setup.webbrowser.open"),
+            patch(
+                "mcp_atlassian.utils.oauth_setup.wait_for_callback",
+                return_value=False,
+            ),
+            patch("mcp_atlassian.utils.oauth_setup.start_callback_server"),
+            caplog.at_level("DEBUG", logger="mcp-atlassian.oauth-setup"),
+        ):
+            mock_config.return_value.get_authorization_url.return_value = auth_url
+            assert (
+                oauth_module.run_oauth_flow(
+                    OAuthSetupArgs(
+                        client_id="c",
+                        client_secret="s",
+                        redirect_uri="http://localhost:8080/callback",
+                        scope="read:jira-work",
+                    )
+                )
+                is False
+            )
+
+        assert "SECRET-STATE" not in caplog.text
+        assert "https://auth.atlassian.com/authorize" in caplog.text
+        assert auth_url in capsys.readouterr().err
 
 
 class TestRedirectUriParsing:
@@ -298,6 +419,48 @@ class TestOAuthFlow:
 class TestInteractiveSetup(BaseAuthTest):
     """Tests for the interactive OAuth setup wizard."""
 
+    @pytest.mark.parametrize(
+        "env_scope",
+        [
+            None,
+            "",
+            "  ",
+            "read:jira-work offline_access",
+            "read:confluence-user search:confluence read:page:confluence "
+            "read:space:confluence offline_access",
+        ],
+    )
+    def test_authorization_preserves_scopes(self, env_scope: str | None) -> None:
+        inputs = ["id", "secret", "https://example.org/cb", ""]
+        with (
+            MockEnvironment.clean_env() as env,
+            patch("builtins.input", side_effect=inputs),
+            patch("mcp_atlassian.utils.oauth_setup.webbrowser.open") as browser,
+            patch(
+                "mcp_atlassian.utils.oauth_setup.wait_for_callback", return_value=False
+            ),
+        ):
+            if env_scope is not None:
+                env["ATLASSIAN_OAUTH_SCOPE"] = env_scope
+            run_oauth_setup()
+            query = parse_qs(urlparse(browser.call_args.args[0]).query)
+            expected = (env_scope or "").strip() or (
+                "read:jira-work write:jira-work "
+                "read:confluence-space.summary offline_access"
+            )
+            assert query["scope"] == [expected]
+
+    def test_helm_keeps_existing_scopes(self) -> None:
+        values = Path(__file__).resolve().parents[3] / "helm" / "values.yaml"
+        scope = yaml.safe_load(values.read_text(encoding="utf-8"))["oauth"]["scope"]
+        assert scope.split() == [
+            "read:jira-work",
+            "write:jira-work",
+            "read:confluence-content.all",
+            "write:confluence-content",
+            "offline_access",
+        ]
+
     def test_run_oauth_setup_with_env_vars(self):
         """Test interactive setup using environment variables."""
         with MockEnvironment.oauth_env() as env_vars:
@@ -316,6 +479,7 @@ class TestInteractiveSetup(BaseAuthTest):
                     vars(args),
                     client_id=env_vars["ATLASSIAN_OAUTH_CLIENT_ID"],
                     client_secret=env_vars["ATLASSIAN_OAUTH_CLIENT_SECRET"],
+                    scope=env_vars["ATLASSIAN_OAUTH_SCOPE"],
                 )
 
     @pytest.mark.parametrize(
@@ -348,6 +512,7 @@ class TestInteractiveSetup(BaseAuthTest):
 
                 if expected_result == 0:
                     mock_flow.assert_called_once()
+                    assert mock_flow.call_args.args[0].scope == input_values[-1]
                 else:
                     mock_flow.assert_not_called()
 

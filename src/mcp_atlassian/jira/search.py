@@ -1,7 +1,6 @@
 """Module for Jira search operations."""
 
 import logging
-import re
 from typing import Any
 
 import requests
@@ -10,9 +9,16 @@ from requests.exceptions import HTTPError
 from ..models.jira import JiraSearchResult
 from ..utils.decorators import handle_auth_errors
 from ..utils.pagination import clamp_limit
-from .client import JiraClient
+from ..utils.query_scope import and_scope_clause
+from ..utils.urls import path_segment
+from .client import MAX_PAGED_REQUESTS, JiraClient
 from .constants import DEFAULT_READ_JIRA_FIELDS
 from .protocols import IssueOperationsProto
+from .scope import (
+    allowed_project_keys,
+    output_scope_kwargs,
+    refuse_out_of_scope_jql_references,
+)
 from .utils import quote_jql_identifier_if_needed, sanitize_jql_reserved_words
 
 logger = logging.getLogger("mcp-jira")
@@ -32,9 +38,17 @@ class SearchMixin(JiraClient, IssueOperationsProto):
         (both are ANDed), never replace it — otherwise the tool argument would
         defeat the operator's allowlist in shared-credential deployments.
         """
+        scoped = jql
         for filter_str in (self.config.projects_filter, projects_filter):
             if filter_str:
-                jql = self._and_projects_filter(jql, filter_str)
+                scoped = self._and_projects_filter(scoped, filter_str)
+        # After the balance check above, so a malformed query gets that error.
+        allowed = allowed_project_keys(self.config)
+        if allowed:
+            refuse_out_of_scope_jql_references(
+                jql, allowed, output_scope_kwargs(self)["changelog_field_kinds"]
+            )
+        jql = scoped
         return jql
 
     def _and_projects_filter(self, jql: str, filter_to_use: str) -> str:
@@ -48,27 +62,12 @@ class SearchMixin(JiraClient, IssueOperationsProto):
             quoted_projects = [quote_jql_identifier_if_needed(p) for p in projects]
             projects_list = ", ".join(quoted_projects)
             project_query = f"project IN ({projects_list})"
-        grouped_project_query = f"({project_query})"
-
-        if not jql:
-            jql = project_query
-        elif jql.strip().upper().startswith("ORDER BY"):
-            jql = f"{project_query} {jql}"
-        else:
-            # Always AND the allowlist, even when the caller's query already names a
-            # project: a caller-supplied `project = X` must not be able to escape the
-            # configured allowlist (out-of-allowlist queries then return empty).
-            # Extract a trailing ORDER BY so the AND does not produce invalid JQL.
-            order_match = re.search(r"\s+(ORDER\s+BY\s+.*)$", jql, re.IGNORECASE)
-            if order_match:
-                order_clause = order_match.group(1)
-                jql_without_order = jql[: order_match.start()]
-                jql = (
-                    f"({jql_without_order}) AND {grouped_project_query} {order_clause}"
-                )
-            else:
-                jql = f"({jql}) AND {grouped_project_query}"
-
+        # Always AND the allowlist, even when the caller's query already names a
+        # project: a caller-supplied `project = X` must not be able to escape the
+        # configured allowlist (out-of-allowlist queries then return empty).
+        # The caller's JQL is validated as one balanced expression first, so a
+        # stray `)` cannot close the wrapper and OR around the allowlist.
+        jql = and_scope_clause(jql, project_query, "JQL")
         logger.info(f"Applied projects filter to query: {jql}")
         return jql
 
@@ -144,6 +143,7 @@ class SearchMixin(JiraClient, IssueOperationsProto):
                 all_issues: list[dict[str, Any]] = []
                 field_names: dict[str, Any] = {}
                 next_page_token: str | None = page_token
+                requested_tokens: set[str] = set()
 
                 while len(all_issues) < limit:
                     # Only request the remaining count to avoid over-fetching.
@@ -153,6 +153,7 @@ class SearchMixin(JiraClient, IssueOperationsProto):
                     request_body["maxResults"] = min(remaining, 100)
 
                     if next_page_token:
+                        requested_tokens.add(next_page_token)
                         request_body["nextPageToken"] = next_page_token
 
                     response = self.jira.post(
@@ -175,6 +176,11 @@ class SearchMixin(JiraClient, IssueOperationsProto):
                     next_page_token = response.get("nextPageToken")
                     if not next_page_token:
                         break
+                    if next_page_token in requested_tokens:
+                        # Do not hand a looping cursor back to the caller either.
+                        logger.warning("Stopping Jira search on a repeated page token")
+                        next_page_token = None
+                        break
 
                 # Build response dict for model
                 # Note: v3 API doesn't provide total count, so we use -1
@@ -193,6 +199,7 @@ class SearchMixin(JiraClient, IssueOperationsProto):
                     response_dict,
                     base_url=self.config.url,
                     requested_fields=fields_param,
+                    **output_scope_kwargs(self),
                 )
 
                 return search_result
@@ -208,7 +215,10 @@ class SearchMixin(JiraClient, IssueOperationsProto):
 
                 # Convert the response to a search result model
                 search_result = JiraSearchResult.from_api_response(
-                    response, base_url=self.config.url, requested_fields=fields_param
+                    response,
+                    base_url=self.config.url,
+                    requested_fields=fields_param,
+                    **output_scope_kwargs(self),
                 )
 
                 # Return the full search result object
@@ -220,11 +230,72 @@ class SearchMixin(JiraClient, IssueOperationsProto):
             logger.error(f"Error searching issues with JQL '{jql}': {str(e)}")
             raise Exception(f"Error searching issues: {str(e)}") from e
 
+    def _cloud_board_issues(
+        self,
+        board_id: str,
+        jql: str,
+        fields: str | list[str],
+        start: int,
+        limit: int,
+        expand: str | None,
+    ) -> dict[str, Any]:
+        """Map token pages to the tool's offset window and total.
+
+        The total is exact when the last page is reached within
+        ``MAX_PAGED_REQUESTS`` pages and -1 (unknown) otherwise.
+        """
+        path = f"rest/software/1.0/board/{path_segment(board_id)}/issue"
+        params: dict[str, Any] = {
+            "jql": jql,
+            "fields": ",".join(fields) if isinstance(fields, list) else fields,
+            "maxResults": 100,
+        }
+        if expand:
+            params["expand"] = expand
+
+        # The enhanced endpoint omits total. Count through the last page
+        # while retaining only the requested slice and its field metadata,
+        # but stop at the page limit so the cost does not grow with the board.
+        total = 0
+        issues: list[dict[str, Any]] = []
+        names: dict[str, str] = {}
+        seen: set[str] = set()
+        for _ in range(MAX_PAGED_REQUESTS):
+            page = self.jira.get(path, params=params)
+            if not isinstance(page, dict) or not isinstance(page.get("issues"), list):
+                raise TypeError("Invalid Jira Cloud board issue response")
+            batch = page["issues"]
+            if total < start + limit and total + len(batch) > start:
+                issues.extend(batch[max(0, start - total) : start + limit - total])
+                if isinstance(page.get("names"), dict):
+                    names.update(page["names"])
+            total += len(batch)
+            token = page.get("nextPageToken")
+            if not token:
+                if page.get("isLast") is False:
+                    raise ValueError("Jira board response missing nextPageToken")
+                break
+            if token in seen:
+                raise ValueError("Jira board returned a repeated nextPageToken")
+            seen.add(token)
+            params = {**params, "nextPageToken": token}
+        else:
+            logger.warning("Stopping board %s pagination at the page limit", board_id)
+            total = -1
+
+        return {
+            "issues": issues,
+            "names": names,
+            "total": total,
+            "startAt": start,
+            "maxResults": limit,
+        }
+
     def get_board_issues(
         self,
         board_id: str,
         jql: str,
-        fields: str | None = None,
+        fields: str | list[str] | None = None,
         start: int = 0,
         limit: int = 50,
         expand: str | None = None,
@@ -260,14 +331,19 @@ class SearchMixin(JiraClient, IssueOperationsProto):
             if fields_param is None:
                 fields_param = ",".join(sorted(DEFAULT_READ_JIRA_FIELDS))
 
-            response = self.jira.get_issues_for_board(
-                board_id=board_id,
-                jql=jql,
-                fields=fields_param,
-                start=start,
-                limit=limit,
-                expand=expand,
-            )
+            if self.config.is_cloud:
+                response = self._cloud_board_issues(
+                    board_id, jql, fields_param, start, limit, expand
+                )
+            else:
+                response = self.jira.get_issues_for_board(
+                    board_id=path_segment(board_id),
+                    jql=jql,
+                    fields=fields_param,
+                    start=start,
+                    limit=limit,
+                    expand=expand,
+                )
             if not isinstance(response, dict):
                 msg = f"Unexpected return value type from `jira.get_issues_for_board`: {type(response)}"
                 logger.error(msg)
@@ -275,7 +351,10 @@ class SearchMixin(JiraClient, IssueOperationsProto):
 
             # Convert the response to a search result model
             search_result = JiraSearchResult.from_api_response(
-                response, base_url=self.config.url, requested_fields=fields_param
+                response,
+                base_url=self.config.url,
+                requested_fields=fields_param,
+                **output_scope_kwargs(self),
             )
             return search_result
         except requests.HTTPError as e:

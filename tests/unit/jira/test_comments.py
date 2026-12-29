@@ -1,15 +1,204 @@
 """Tests for the Jira Comments mixin."""
 
-from unittest.mock import Mock
+from copy import deepcopy
+from typing import Any
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from requests.exceptions import HTTPError
 
+from mcp_atlassian.jira import JiraConfig, JiraFetcher
 from mcp_atlassian.jira.comments import CommentsMixin
+from src.mcp_atlassian.models.jira.adf import markdown_to_adf
+from src.mcp_atlassian.preprocessing.base import MAX_USER_LOOKUPS_PER_CALL
+
+
+def _issue_in_own_project(issue_key: str, fields: str | None = None) -> dict:
+    """Answer the internal-only project lookup with the key's own project."""
+    return {
+        "id": "10",
+        "key": issue_key,
+        "fields": {"project": {"key": issue_key.split("-")[0]}},
+    }
+
+
+def test_cloud_comment_mention_survives_an_edit(jira_fetcher: JiraFetcher) -> None:
+    """Issue and list reads must both preserve the mention on writeback."""
+    api = jira_fetcher.jira
+    api.get_issue.return_value = {
+        "id": "42",
+        "key": "OPS-7",
+        "fields": {"comment": {}},
+    }
+    api.issue_get_comments.side_effect = lambda key: {
+        "comments": [{"id": "9", "body": "See [~accountid:77:a-b]."}]
+    }
+    api.user.return_value = {"displayName": "Lee_A_B"}
+
+    issue = jira_fetcher.get_issue("OPS-7", fields="comment")
+    listed = jira_fetcher.get_issue_comments("OPS-7")[0]
+    text = issue.to_simplified_dict()["comments"][0]["body"]
+    assert listed["body"] == text == "See @[Lee_A_B](accountid:77:a-b)."
+    assert api.user.call_count == 2
+    api.user.assert_called_with(account_id="77:a-b")
+    inline = markdown_to_adf(text)["content"][0]["content"]
+    assert inline[1] == {
+        "type": "mention",
+        "attrs": {"id": "77:a-b", "text": "@Lee_A_B"},
+    }
+
+
+def test_cloud_adf_comment_keeps_code_mentions_and_visibility(
+    jira_fetcher: JiraFetcher,
+) -> None:
+    text = "Ask @[Lee_A_B](accountid:77:a-b) about `read_config_file`."
+    audience = {"type": "group", "value": "support"}
+    record = {"id": "9", "body": markdown_to_adf(text), "visibility": audience}
+    api = jira_fetcher.jira
+    api.get_issue.return_value = {
+        "id": "42",
+        "key": "OPS-7",
+        "fields": {"comment": {}},
+    }
+    api.issue_get_comments.return_value = {"comments": [record]}
+    jira_fetcher._post_api3 = Mock(return_value=record)
+    jira_fetcher._put_api3 = Mock(return_value=record)
+    issue = jira_fetcher.get_issue("OPS-7", fields="comment")
+    for comment in (
+        issue.to_simplified_dict()["comments"][0],
+        jira_fetcher.get_issue_comments("OPS-7")[0],
+        jira_fetcher.add_comment("OPS-7", text),
+        jira_fetcher.edit_comment("OPS-7", "9", text),
+    ):
+        assert comment["body"] == text
+        assert comment["visibility"] == audience
+    api.user.assert_not_called()
+
+
+def test_wiki_comment_skips_mentions_in_code(jira_fetcher: JiraFetcher) -> None:
+    api = jira_fetcher.jira
+    api.user.return_value = {"displayName": "Lee"}
+    api.issue_get_comments.return_value = {
+        "comments": [
+            {"body": "Use {{[~accountid:example]}} for [~accountid:real]."},
+            {"body": "{code}sample [~accountid:another]{code}"},
+        ]
+    }
+    inline, block = jira_fetcher.get_issue_comments("OPS-7")
+    assert inline["body"] == "Use `[~accountid:example]` for @[Lee](accountid:real)."
+    assert "[~accountid:another]" in block["body"]
+    api.user.assert_called_once_with(account_id="real")
+
+
+def test_mention_lookup_limit_applies_across_comments(
+    jira_fetcher: JiraFetcher,
+) -> None:
+    """Unresolved users keep their account IDs once the read budget is spent."""
+    api = jira_fetcher.jira
+    api.user.return_value = {"displayName": "Jo"}
+    api.issue_get_comments.return_value = {
+        "comments": [
+            {"body": "[~accountid:0]"},
+            {
+                "body": " ".join(
+                    f"[~accountid:{i}]" for i in range(MAX_USER_LOOKUPS_PER_CALL)
+                )
+            },
+            {"body": "[~accountid:extra] [~accountid:0]"},
+        ]
+    }
+    comments = jira_fetcher.get_issue_comments("OPS-7")
+    assert api.user.call_count == MAX_USER_LOOKUPS_PER_CALL
+    assert comments[-1]["body"] == "User:extra @[Jo](accountid:0)"
+
+
+def test_unavailable_comment_profile_keeps_identifier(
+    jira_fetcher: JiraFetcher,
+) -> None:
+    """Lookup failure leaves both occurrences readable."""
+    api = jira_fetcher.jira
+    api.user.side_effect = HTTPError("Forbidden")
+    api.issue_get_comments.return_value = {
+        "comments": [{"body": "[~accountid:42] / [~accountid:42]"}]
+    }
+    assert jira_fetcher.get_issue_comments("P-5")[0]["body"] == "User:42 / User:42"
+    api.user.assert_called_once_with(account_id="42")
+
+
+def test_server_comment_does_not_query_cloud_users(jira_fetcher: JiraFetcher) -> None:
+    """Server/DC continues to use the offline comment conversion."""
+    jira_fetcher.config.url = "https://jira.example.org"
+    api = jira_fetcher.jira
+    api.issue_get_comments.return_value = {"comments": [{"body": "[~accountid:12]"}]}
+    assert jira_fetcher.get_issue_comments("P-5")[0]["body"] == "User:12"
+    api.user.assert_not_called()
 
 
 class TestCommentsMixin:
     """Tests for the CommentsMixin class."""
+
+    @pytest.mark.parametrize("operation", ["get", "add", "edit"])
+    @pytest.mark.parametrize("is_cloud", [True, False])
+    @pytest.mark.parametrize(
+        "stored_visibility",
+        [
+            {"type": "group", "value": "stored-group", "identifier": "group-id"},
+            {"type": "role", "value": "Administrators"},
+            None,
+        ],
+        ids=["group", "role", "unrestricted"],
+    )
+    def test_comment_responses_preserve_stored_visibility(
+        self,
+        comments_mixin: CommentsMixin,
+        server_comments_mixin: CommentsMixin,
+        operation: str,
+        is_cloud: bool,
+        stored_visibility: dict[str, str] | None,
+    ) -> None:
+        """Read/write responses report Jira's restriction, not the request value."""
+        mixin = comments_mixin if is_cloud else server_comments_mixin
+        response = {
+            "id": "10001",
+            "body": "Stored comment",
+            "author": {"displayName": "Test User"},
+        }
+        if stored_visibility is not None:
+            response["visibility"] = stored_visibility
+        original = deepcopy(response)
+        mixin.jira.issue_get_comments.return_value = {"comments": [response]}
+        mixin.jira.issue_add_comment.return_value = response
+        mixin.jira.issue_edit_comment.return_value = response
+        mixin._post_api3 = Mock(return_value=response)
+        mixin._put_api3 = Mock(return_value=response)
+        requested_visibility = {"type": "group", "value": "requested-group"}
+
+        if operation == "get":
+            output = mixin.get_issue_comments("TEST-123")[0]
+            mixin.jira.issue_get_comments.assert_called_once_with("TEST-123")
+        elif operation == "add":
+            output = mixin.add_comment(
+                "TEST-123", "Comment", visibility=requested_visibility
+            )
+            if is_cloud:
+                mixin._post_api3.assert_called_once()
+            else:
+                mixin.jira.issue_add_comment.assert_called_once()
+        else:
+            output = mixin.edit_comment(
+                "TEST-123", "10001", "Comment", visibility=requested_visibility
+            )
+            if is_cloud:
+                mixin._put_api3.assert_called_once()
+            else:
+                mixin.jira.issue_edit_comment.assert_called_once()
+
+        if stored_visibility is None:
+            assert "visibility" not in output
+        else:
+            assert output["visibility"] == stored_visibility
+        assert output["body"] == "Stored comment"
+        assert response == original
 
     @pytest.fixture
     def comments_mixin(self, jira_client):
@@ -155,11 +344,7 @@ class TestCommentsMixin:
             comments_mixin.get_issue_comments("TEST-123")
 
     def test_get_issue_comments_adf_body(self, comments_mixin):
-        """Regression test for #1488: Jira Cloud (REST API v3) returns
-        comment bodies as ADF dicts; get_issue_comments previously raised
-        TypeError from re.sub() in _process_mentions because the dict was
-        passed straight to _clean_text. adf_to_text() must be applied
-        first, matching the pattern in add_comment / edit_comment."""
+        """Only legacy comment strings should pass through wiki conversion."""
         comments_mixin.jira.issue_get_comments.return_value = {
             "comments": [
                 {
@@ -197,13 +382,23 @@ class TestCommentsMixin:
         result = comments_mixin.get_issue_comments("TEST-123")
 
         assert len(result) == 2
-        # ADF body converted to plain text and forwarded to _clean_text.
-        # The fixture's mock _clean_text is the identity function, so the
-        # plain-text extraction result is what comes back.
+        comments_mixin._clean_text.assert_called_once_with(
+            "This is a plain text comment"
+        )
         assert "Hello from ADF" in result[0]["body"]
         assert "doc" not in result[0]["body"]
-        # Plain string body passes through adf_to_text unchanged.
         assert result[1]["body"] == "This is a plain text comment"
+
+    def test_cloud_comment_keeps_inline_identifiers(self, comments_mixin: Any) -> None:
+        def echo(path: str, data: dict[str, Any]) -> dict[str, Any]:
+            assert path == "issue/TEST-123/comment"
+            return {"body": data["body"], "created": "2024-01-01T10:00:00.000+0000"}
+
+        comments_mixin._post_api3 = Mock(side_effect=echo)
+        message = "Call `read_config_file` before `init_log_dir`."
+        posted = comments_mixin.add_comment("TEST-123", message)
+        assert posted["body"] == message
+        comments_mixin._clean_text.assert_not_called()
 
     def test_add_comment_basic(self, comments_mixin):
         """Test add_comment with basic data (Cloud → ADF via v3 API)."""
@@ -483,6 +678,68 @@ class TestCommentsMixin:
         with pytest.raises(Exception, match="Error editing comment"):
             comments_mixin.edit_comment("TEST-123", "10001", "Updated comment")
 
+    def test_edit_comment_preserves_existing_media(self, comments_mixin):
+        """Editing a comment keeps the images it already had."""
+        media_node = {
+            "type": "mediaSingle",
+            "attrs": {"layout": "center"},
+            "content": [
+                {
+                    "type": "media",
+                    "attrs": {"id": "uuid-1", "type": "file", "collection": "jira"},
+                }
+            ],
+        }
+        comments_mixin.jira.get = Mock(
+            return_value={
+                "id": "10001",
+                "body": {
+                    "version": 1,
+                    "type": "doc",
+                    "content": [
+                        {
+                            "type": "paragraph",
+                            "content": [{"type": "text", "text": "old"}],
+                        },
+                        media_node,
+                    ],
+                },
+            }
+        )
+        comments_mixin._put_api3 = Mock(
+            return_value={
+                "id": "10001",
+                "body": "new text",
+                "updated": "2024-01-01T12:00:00.000+0000",
+                "author": {"displayName": "John Doe"},
+            }
+        )
+
+        comments_mixin.edit_comment("TEST-123", "10001", "new text")
+
+        sent_body = comments_mixin._put_api3.call_args[0][1]["body"]
+        assert media_node in sent_body["content"]
+        comments_mixin.jira.get.assert_called_once_with(
+            "rest/api/3/issue/TEST-123/comment/10001"
+        )
+
+    def test_edit_comment_media_lookup_failure_still_edits(self, comments_mixin):
+        """A failed lookup does not block the edit."""
+        comments_mixin.jira.get = Mock(side_effect=ValueError("boom"))
+        comments_mixin._put_api3 = Mock(
+            return_value={
+                "id": "10001",
+                "body": "new text",
+                "updated": "2024-01-01T12:00:00.000+0000",
+                "author": {"displayName": "John Doe"},
+            }
+        )
+
+        result = comments_mixin.edit_comment("TEST-123", "10001", "new text")
+
+        assert result["id"] == "10001"
+        comments_mixin._put_api3.assert_called_once()
+
     def test_markdown_to_jira_cloud(self, comments_mixin):
         """Test _markdown_to_jira returns ADF dict on Cloud."""
         result = comments_mixin._markdown_to_jira("Markdown text")
@@ -633,6 +890,7 @@ class TestCommentsMixin:
 
     def test_add_servicedesk_comment_404_is_strict(self, comments_mixin):
         """The ServiceDesk helper keeps raising its 404 error."""
+        comments_mixin.config.url = "https://dc.example.com"
         comments_mixin.jira.post.side_effect = Exception("404 Client Error: Not Found")
 
         with pytest.raises(Exception, match="not a JSM service desk issue"):
@@ -794,6 +1052,10 @@ class TestInternalOnlyProjectsGuard:
         config = jira_config_factory(internal_only_projects=frozenset({"CC"}))
         mixin = CommentsMixin(config=config)
         mixin.jira = Mock()
+        mixin.jira.issue.side_effect = _issue_in_own_project
+        mixin.jira.issue_get_comment.side_effect = lambda key, cid: {
+            "self": f"https://jira.example.test/rest/api/2/issue/10/comment/{cid}"
+        }
         mixin.jira.default_headers = {}
         mixin.preprocessor = Mock()
         mixin.preprocessor.markdown_to_jira = Mock(return_value="formatted")
@@ -923,12 +1185,18 @@ class TestInternalOnlyProjectsGuard:
             }
         )
         result = guarded_mixin.edit_comment("TEST-1", "1", "updated")
-        guarded_mixin.jira.get.assert_not_called()
+        # The media-preservation read is expected; the ServiceDesk lookup is not.
+        assert not [
+            call
+            for call in guarded_mixin.jira.get.call_args_list
+            if "servicedeskapi" in str(call)
+        ]
         guarded_mixin._put_api3.assert_called_once()
         assert result["id"] == "1"
 
     def test_edit_comment_internal_only_rejects_public_comment(self, guarded_mixin):
         """Listed project + currently-public target comment is rejected."""
+        guarded_mixin.config.url = "https://dc.example.com"
         guarded_mixin.jira.get.return_value = {"id": "5", "public": True}
         with pytest.raises(ValueError, match="PUBLIC"):
             guarded_mixin.edit_comment("CC-1", "5", "Updated text")
@@ -948,7 +1216,12 @@ class TestInternalOnlyProjectsGuard:
             }
         )
         result = guarded_mixin.edit_comment("CC-1", "5", "Updated text")
-        guarded_mixin.jira.get.assert_called_once()
+        servicedesk_calls = [
+            call
+            for call in guarded_mixin.jira.get.call_args_list
+            if "servicedeskapi" in str(call)
+        ]
+        assert len(servicedesk_calls) == 1
         guarded_mixin._put_api3.assert_called_once()
         assert result["id"] == "5"
 
@@ -973,15 +1246,38 @@ class TestInternalOnlyProjectsGuard:
         with pytest.raises(ValueError, match="PUBLIC"):
             guarded_mixin.edit_comment("CC-1", "5", "Updated text")
 
+    # --- delete_comment ---
+
+    def test_delete_comment_internal_only_rejects_public_comment(self, guarded_mixin):
+        """Removing a customer-visible comment changes the portal view too."""
+        guarded_mixin.jira.get.return_value = {"id": "5", "public": True}
+        guarded_mixin._delete_api3 = Mock()
+        with pytest.raises(ValueError, match="PUBLIC"):
+            guarded_mixin.delete_comment("CC-1", "5")
+        guarded_mixin._delete_api3.assert_not_called()
+
+    def test_delete_comment_internal_only_accepts_internal_comment(self, guarded_mixin):
+        """An internal note in a guarded project may still be deleted."""
+        guarded_mixin.jira.get.return_value = {"id": "5", "public": False}
+        guarded_mixin._delete_api3 = Mock(return_value=None)
+        assert guarded_mixin.delete_comment("CC-1", "5") is True
+        guarded_mixin._delete_api3.assert_called_once_with("issue/CC-1/comment/5")
+
+    def test_delete_comment_unlisted_project_unaffected(self, guarded_mixin):
+        """An unlisted project pays no ServiceDesk round-trip and deletes."""
+        guarded_mixin._delete_api3 = Mock(return_value=None)
+        assert guarded_mixin.delete_comment("TEST-1", "5") is True
+        guarded_mixin.jira.get.assert_not_called()
+
 
 class TestInternalOnlyNonRequestIssues:
     """A guarded project may also hold issues that are not JSM requests.
 
     JIRA_INTERNAL_ONLY_PROJECTS names a project, but only a customer
     request has a portal view. An agent-created Task or Sub-task in the
-    same project has no portal audience, and the ServiceDesk comment API
-    does not exist for it — so enforcing the guard there left no way to
-    comment on it at all.
+    same project has none while it stays a non-request, and the ServiceDesk
+    comment API does not exist for it — so enforcing the guard there left
+    no way to comment on it at all.
     """
 
     @pytest.fixture
@@ -990,6 +1286,10 @@ class TestInternalOnlyNonRequestIssues:
         config = jira_config_factory(internal_only_projects=frozenset({"CC"}))
         mixin = CommentsMixin(config=config)
         mixin.jira = Mock()
+        mixin.jira.issue.side_effect = _issue_in_own_project
+        mixin.jira.issue_get_comment.side_effect = lambda key, cid: {
+            "self": f"https://jira.example.test/rest/api/2/issue/10/comment/{cid}"
+        }
         mixin.jira.default_headers = {}
         mixin.preprocessor = Mock()
         mixin.preprocessor.markdown_to_jira = Mock(return_value="formatted")
@@ -1009,15 +1309,15 @@ class TestInternalOnlyNonRequestIssues:
         """Make the request lookup answer 404 (definitely not a request)."""
         guarded_mixin.jira.get.side_effect = HTTPError(response=Mock(status_code=404))
 
-    @pytest.mark.parametrize("public", [None, True, False])
+    @pytest.mark.parametrize("public", [None, False])
     def test_non_request_issue_posts_via_ordinary_path(self, guarded_mixin, public):
-        """A non-request issue accepts a comment whatever `public` says.
+        """A non-request issue takes an internal note through the ordinary path.
 
-        There is no portal audience to leak to, so the guard does not apply
-        and the ordinary comment path is used. Before this, public=True and
-        an omitted public were rejected outright, while public=False failed
-        against a ServiceDesk endpoint that does not exist for the issue —
-        leaving no way in.
+        The ServiceDesk comment API does not exist for a non-request, so the
+        comment posts as an ordinary one carrying the internal-note property
+        (see TestInternalNoteOnNonRequest). Before the exemption an omitted
+        public was rejected outright, while public=False failed against the
+        missing ServiceDesk endpoint — leaving no way in.
         """
         self._not_a_request(guarded_mixin)
         result = guarded_mixin.add_comment("CC-1", "note", public=public)
@@ -1025,17 +1325,26 @@ class TestInternalOnlyNonRequestIssues:
         guarded_mixin.jira.post.assert_not_called()
         assert result["id"] == "1"
 
+    def test_non_request_public_true_is_rejected(self, guarded_mixin):
+        """public=True asks for a customer-visible comment, which the project
+        forbids; failing is clearer than posting it internal or public."""
+        self._not_a_request(guarded_mixin)
+        with pytest.raises(ValueError, match="internal-only"):
+            guarded_mixin.add_comment("CC-1", "note", public=True)
+        guarded_mixin._post_api3.assert_not_called()
+        guarded_mixin.jira.post.assert_not_called()
+
     def test_restricted(self, guarded_mixin):
         """A non-request issue can use ordinary Jira visibility restrictions."""
         self._not_a_request(guarded_mixin)
         visibility = {"type": "group", "value": "jira-users"}
 
-        result = guarded_mixin.add_comment(
-            "CC-1", "note", visibility=visibility, public=True
-        )
+        result = guarded_mixin.add_comment("CC-1", "note", visibility=visibility)
 
         guarded_mixin._post_api3.assert_called_once()
-        assert guarded_mixin._post_api3.call_args.args[1]["visibility"] == visibility
+        data = guarded_mixin._post_api3.call_args.args[1]
+        assert data["visibility"] == visibility
+        assert data["properties"] == INTERNAL_NOTE_PROPERTIES
         guarded_mixin.jira.post.assert_not_called()
         assert result["id"] == "1"
 
@@ -1108,6 +1417,348 @@ class TestInternalOnlyNonRequestIssues:
         """Projects outside the setting never pay the extra round-trip."""
         guarded_mixin.add_comment("TEST-1", "note")
         guarded_mixin.jira.get.assert_not_called()
+
+
+class TestPublicOnUnlistedProjects:
+    """`public` on a project outside JIRA_INTERNAL_ONLY_PROJECTS.
+
+    Since #1748 an explicit `public` always routed to the ServiceDesk API,
+    so on an issue that is not a JSM customer request the call errored where
+    it used to post an ordinary comment. A definite non-request takes the
+    ordinary path (public=False adds the internal-note property, see
+    TestInternalNoteOnNonRequest); anything else keeps the ServiceDesk path
+    with no fallback.
+    """
+
+    ORDINARY_RESPONSE = {
+        "id": "1",
+        "body": "note",
+        "created": "2024-01-01T10:00:00.000+0000",
+        "author": {"displayName": "A"},
+    }
+
+    @pytest.fixture
+    def mixin(self, jira_config_factory):
+        mixin = CommentsMixin(config=jira_config_factory())
+        mixin.jira = Mock()
+        mixin.jira.default_headers = {}
+        mixin.jira.issue_add_comment = Mock()
+        mixin.preprocessor = Mock()
+        mixin.preprocessor.markdown_to_jira = Mock(return_value="formatted")
+        mixin._clean_text = Mock(side_effect=lambda x: x)
+        mixin._post_api3 = Mock(return_value=self.ORDINARY_RESPONSE)
+        return mixin
+
+    @staticmethod
+    def _lookup_url(mixin) -> str:
+        return mixin.jira.get.call_args.args[0]
+
+    @pytest.mark.parametrize("public", [True, False])
+    def test_non_request_posts_ordinary_comment(self, mixin, public):
+        """A definite 404 drops `public` and uses the ordinary path."""
+        mixin.jira.get.side_effect = HTTPError(response=Mock(status_code=404))
+
+        result = mixin.add_comment("TEST-1", "note", public=public)
+
+        mixin.jira.get.assert_called_once()
+        assert self._lookup_url(mixin) == "rest/servicedeskapi/request/TEST-1"
+        mixin._post_api3.assert_called_once()
+        mixin.jira.post.assert_not_called()
+        assert result["id"] == "1"
+
+    def test_non_request_applies_visibility(self, mixin):
+        """With `public` dropped, `visibility` restricts the ordinary comment."""
+        mixin.jira.get.side_effect = HTTPError(response=Mock(status_code=404))
+        visibility = {"type": "role", "value": "Developers"}
+
+        mixin.add_comment("TEST-1", "note", visibility=visibility, public=False)
+
+        mixin._post_api3.assert_called_once()
+        assert mixin._post_api3.call_args.args[1]["visibility"] == visibility
+        mixin.jira.post.assert_not_called()
+
+    def test_request_public_false_uses_servicedesk(self, mixin):
+        """A confirmed request keeps the ServiceDesk path."""
+        mixin.jira.get.return_value = {"issueId": "10001"}
+        mixin.jira.post.return_value = {
+            "id": 7,
+            "body": "Internal note",
+            "public": False,
+            "created": {"iso8601": "2024-01-01T10:00:00.000+0000"},
+            "author": {"displayName": "A"},
+        }
+
+        result = mixin.add_comment("TEST-1", "Internal note", public=False)
+
+        mixin.jira.post.assert_called_once()
+        assert mixin.jira.post.call_args.args[0] == (
+            "rest/servicedeskapi/request/TEST-1/comment"
+        )
+        assert mixin.jira.post.call_args.kwargs["data"] == {
+            "body": "Internal note",
+            "public": False,
+        }
+        mixin._post_api3.assert_not_called()
+        assert result["public"] is False
+
+    @pytest.mark.parametrize("status_code", [403, 404, 500])
+    def test_request_servicedesk_failure_never_falls_back(self, mixin, status_code):
+        """A failed ServiceDesk call on a request never becomes ordinary."""
+        mixin.jira.get.return_value = {"issueId": "10001"}
+        mixin.jira.post.side_effect = HTTPError(response=Mock(status_code=status_code))
+
+        with pytest.raises(Exception, match="ServiceDesk|JSM service desk"):
+            mixin.add_comment("TEST-1", "Internal note", public=False)
+
+        mixin._post_api3.assert_not_called()
+        mixin.jira.issue_add_comment.assert_not_called()
+
+    def test_request_public_with_visibility_still_raises(self, mixin):
+        """The public + visibility conflict is unchanged for real requests."""
+        mixin.jira.get.return_value = {"issueId": "10001"}
+        with pytest.raises(ValueError, match="Cannot use both"):
+            mixin.add_comment(
+                "TEST-1",
+                "note",
+                visibility={"type": "group", "value": "jira-users"},
+                public=False,
+            )
+        mixin.jira.post.assert_not_called()
+        mixin._post_api3.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "lookup_error",
+        [
+            HTTPError(response=Mock(status_code=403)),
+            HTTPError(response=Mock(status_code=500)),
+            Exception("connection reset"),
+        ],
+    )
+    def test_inconclusive_lookup_fails_closed(self, mixin, lookup_error):
+        """Anything short of a definite 404 keeps the ServiceDesk path."""
+        mixin.jira.get.side_effect = lookup_error
+        mixin.jira.post.side_effect = HTTPError(response=Mock(status_code=404))
+
+        with pytest.raises(Exception, match="ServiceDesk|JSM service desk"):
+            mixin.add_comment("TEST-1", "Internal note", public=False)
+
+        mixin.jira.post.assert_called_once()
+        mixin._post_api3.assert_not_called()
+        mixin.jira.issue_add_comment.assert_not_called()
+
+    @pytest.mark.parametrize("response", [{}, {"issueId": None}, "not a dict", None])
+    def test_unexpected_lookup_body_fails_closed(self, mixin, response):
+        """An unrecognisable lookup response is not proof of a non-request."""
+        mixin.jira.get.return_value = response
+        mixin.jira.post.side_effect = HTTPError(response=Mock(status_code=404))
+
+        with pytest.raises(Exception, match="ServiceDesk|JSM service desk"):
+            mixin.add_comment("TEST-1", "Internal note", public=False)
+
+        mixin._post_api3.assert_not_called()
+
+    @pytest.mark.parametrize("issue_key", ["test-1", " TEST-1", "TEST%2D1"])
+    def test_noncanonical_key_skips_lookup_and_keeps_servicedesk(
+        self, mixin, issue_key
+    ):
+        """A 404 for a non-canonical spelling would not prove a non-request,
+        so such keys are not probed and keep the ServiceDesk routing."""
+        mixin.jira.post.side_effect = HTTPError(response=Mock(status_code=404))
+
+        with pytest.raises(Exception, match="ServiceDesk|JSM service desk"):
+            mixin.add_comment(issue_key, "Internal note", public=False)
+
+        mixin.jira.get.assert_not_called()
+        mixin._post_api3.assert_not_called()
+
+    def test_public_none_pays_no_lookup(self, mixin):
+        """An ordinary comment never makes the extra request lookup."""
+        result = mixin.add_comment("TEST-1", "note")
+
+        mixin.jira.get.assert_not_called()
+        mixin.jira.post.assert_not_called()
+        mixin._post_api3.assert_called_once()
+        assert result["id"] == "1"
+
+
+INTERNAL_NOTE_PROPERTIES = [{"key": "sd.public.comment", "value": {"internal": True}}]
+
+
+class TestInternalNoteOnNonRequest:
+    """Which comments on a non-request carry the internal-note property.
+
+    Jira stores an ordinary comment with jsdPublic true, so in a JSM project
+    it shows on the portal once the issue gets a request type. The
+    sd.public.comment property keeps an intended-internal comment internal.
+    """
+
+    ORDINARY_RESPONSE = TestPublicOnUnlistedProjects.ORDINARY_RESPONSE
+
+    @pytest.fixture
+    def mixin(self, jira_config_factory):
+        mixin = CommentsMixin(config=jira_config_factory())
+        mixin.jira = Mock()
+        mixin.jira.default_headers = {}
+        mixin.jira.get.side_effect = HTTPError(response=Mock(status_code=404))
+        mixin.jira.issue_add_comment = Mock()
+        mixin.preprocessor = Mock()
+        mixin.preprocessor.markdown_to_jira = Mock(return_value="formatted")
+        mixin._clean_text = Mock(side_effect=lambda x: x)
+        mixin._post_api3 = Mock(return_value=self.ORDINARY_RESPONSE)
+        return mixin
+
+    @pytest.fixture
+    def server_mixin(self, jira_config_factory):
+        mixin = CommentsMixin(
+            config=jira_config_factory(url="https://jira.example.com")
+        )
+        mixin.jira = Mock()
+        mixin.jira.default_headers = {}
+        mixin.jira.get.side_effect = HTTPError(response=Mock(status_code=404))
+        mixin.jira.post.return_value = self.ORDINARY_RESPONSE
+        mixin.jira.issue_add_comment = Mock(return_value=self.ORDINARY_RESPONSE)
+        mixin.preprocessor = Mock()
+        mixin.preprocessor.markdown_to_jira = Mock(return_value="*formatted*")
+        mixin._clean_text = Mock(side_effect=lambda x: x)
+        mixin._post_api3 = Mock()
+        return mixin
+
+    def test_cloud_public_false_posts_internal_property(self, mixin):
+        """The v3 ADF comment carries the internal-note property."""
+        mixin.add_comment("TEST-1", "**note**", public=False)
+
+        mixin._post_api3.assert_called_once()
+        resource, data = mixin._post_api3.call_args.args
+        assert resource == "issue/TEST-1/comment"
+        assert data["properties"] == INTERNAL_NOTE_PROPERTIES
+        assert data["body"]["type"] == "doc"
+        mixin.jira.post.assert_not_called()
+
+    def test_cloud_public_false_keeps_visibility(self, mixin):
+        visibility = {"type": "role", "value": "Developers"}
+
+        mixin.add_comment("TEST-1", "note", visibility=visibility, public=False)
+
+        data = mixin._post_api3.call_args.args[1]
+        assert data["visibility"] == visibility
+        assert data["properties"] == INTERNAL_NOTE_PROPERTIES
+
+    @pytest.mark.parametrize("public", [None, True])
+    def test_public_true_or_omitted_sends_no_property(self, mixin, public):
+        """Outside a guarded project, only public=False marks it internal."""
+        mixin.add_comment("TEST-1", "note", public=public)
+
+        assert "properties" not in mixin._post_api3.call_args.args[1]
+
+    def test_server_public_false_posts_internal_property(self, server_mixin):
+        """Server/DC posts wiki markup to v2 with the property."""
+        result = server_mixin.add_comment("TEST-1", "**note**", public=False)
+
+        server_mixin.jira.post.assert_called_once()
+        assert server_mixin.jira.post.call_args.args[0] == (
+            "rest/api/2/issue/TEST-1/comment"
+        )
+        assert server_mixin.jira.post.call_args.kwargs["data"] == {
+            "body": "*formatted*",
+            "properties": INTERNAL_NOTE_PROPERTIES,
+        }
+        server_mixin.jira.issue_add_comment.assert_not_called()
+        server_mixin._post_api3.assert_not_called()
+        assert result["id"] == "1"
+
+    def test_server_public_true_keeps_ordinary_path(self, server_mixin):
+        server_mixin.add_comment("TEST-1", "note", public=True)
+
+        server_mixin.jira.issue_add_comment.assert_called_once_with(
+            "TEST-1", "*formatted*", None
+        )
+        server_mixin.jira.post.assert_not_called()
+
+    def test_property_post_failure_is_not_retried_without_it(self, mixin):
+        """A rejected internal note must not be re-sent as a public comment."""
+        mixin._post_api3.side_effect = HTTPError(response=Mock(status_code=400))
+
+        with pytest.raises(Exception, match="Error adding comment"):
+            mixin.add_comment("TEST-1", "note", public=False)
+
+        mixin._post_api3.assert_called_once()
+        mixin.jira.post.assert_not_called()
+        mixin.jira.issue_add_comment.assert_not_called()
+
+    def test_server_property_post_failure_is_not_retried(self, server_mixin):
+        server_mixin.jira.post.side_effect = HTTPError(response=Mock(status_code=400))
+
+        with pytest.raises(Exception, match="Error adding comment"):
+            server_mixin.add_comment("TEST-1", "note", public=False)
+
+        server_mixin.jira.post.assert_called_once()
+        server_mixin.jira.issue_add_comment.assert_not_called()
+        server_mixin._post_api3.assert_not_called()
+
+    def test_server_public_false_keeps_visibility(self, server_mixin):
+        visibility = {"type": "role", "value": "Developers"}
+
+        server_mixin.add_comment("TEST-1", "note", visibility=visibility, public=False)
+
+        data = server_mixin.jira.post.call_args.kwargs["data"]
+        assert data["visibility"] == visibility
+        assert data["properties"] == INTERNAL_NOTE_PROPERTIES
+
+    @pytest.fixture
+    def guarded_mixin(self, jira_config_factory):
+        config = jira_config_factory(internal_only_projects=frozenset({"CC"}))
+        mixin = CommentsMixin(config=config)
+        mixin.jira = Mock()
+        mixin.jira.issue.side_effect = _issue_in_own_project
+        mixin.jira.default_headers = {}
+        mixin.jira.get.side_effect = HTTPError(response=Mock(status_code=404))
+        mixin._clean_text = Mock(side_effect=lambda x: x)
+        mixin._post_api3 = Mock(return_value=self.ORDINARY_RESPONSE)
+        return mixin
+
+    @pytest.mark.parametrize("public", [False, None])
+    def test_guarded_project_posts_internal_property(self, guarded_mixin, public):
+        """JIRA_INTERNAL_ONLY_PROJECTS: the non-request exemption marks the
+        comment internal when public is False or omitted. The guard treats an
+        omitted public as customer-visible, so it must not post as one."""
+        guarded_mixin.add_comment("CC-1", "note", public=public)
+
+        data = guarded_mixin._post_api3.call_args.args[1]
+        assert data["properties"] == INTERNAL_NOTE_PROPERTIES
+        guarded_mixin.jira.post.assert_not_called()
+
+    def test_guarded_project_server_omitted_public_posts_internal_property(
+        self, jira_config_factory
+    ):
+        config = jira_config_factory(
+            url="https://jira.example.com",
+            internal_only_projects=frozenset({"CC"}),
+        )
+        mixin = CommentsMixin(config=config)
+        mixin.jira = Mock()
+        mixin.jira.issue.side_effect = _issue_in_own_project
+        mixin.jira.default_headers = {}
+        mixin.jira.get.side_effect = HTTPError(response=Mock(status_code=404))
+        mixin.jira.post.return_value = self.ORDINARY_RESPONSE
+        mixin.jira.issue_add_comment = Mock()
+        mixin.preprocessor = Mock()
+        mixin.preprocessor.markdown_to_jira = Mock(return_value="*formatted*")
+        mixin._clean_text = Mock(side_effect=lambda x: x)
+
+        mixin.add_comment("CC-1", "note")
+
+        assert mixin.jira.post.call_args.kwargs["data"]["properties"] == (
+            INTERNAL_NOTE_PROPERTIES
+        )
+        mixin.jira.issue_add_comment.assert_not_called()
+
+    def test_guarded_project_public_true_is_rejected(self, guarded_mixin):
+        """An explicit public=True gets the same refusal as on a request."""
+        with pytest.raises(ValueError, match="internal-only"):
+            guarded_mixin.add_comment("CC-1", "note", public=True)
+
+        guarded_mixin._post_api3.assert_not_called()
+        guarded_mixin.jira.post.assert_not_called()
 
 
 class TestServiceDeskErrorStatusDetection:
@@ -1277,3 +1928,260 @@ def _node_types_with_marks(adf: dict) -> list[list[str]]:
 
     walk(adf)
     return out
+
+
+class TestInternalOnlyKeyAlias:
+    """An old or moved key resolves to the guarded project's current issue."""
+
+    @pytest.fixture
+    def mixin(self, jira_config_factory):
+        config = jira_config_factory(internal_only_projects=frozenset({"CC"}))
+        mixin = CommentsMixin(config=config)
+        mixin.jira = Mock()
+        mixin.jira.default_headers = {}
+        mixin.jira.issue.return_value = {
+            "key": "CC-5",
+            "fields": {"project": {"key": "CC"}},
+        }
+        mixin.preprocessor = Mock()
+        mixin.preprocessor.markdown_to_jira = Mock(return_value="formatted")
+        mixin._clean_text = Mock(side_effect=lambda x: x)
+        return mixin
+
+    @pytest.mark.parametrize("public", [None, True])
+    def test_add_comment_on_alias_is_refused(self, mixin, public) -> None:
+        with pytest.raises(ValueError, match="internal-only"):
+            mixin.add_comment("OLD-12", "note", public=public)
+        mixin.jira.issue.assert_called_with("OLD-12", fields="project")
+        assert not mixin.jira.post.called
+        assert not mixin.jira.issue_add_comment.called
+
+    def test_alias_internal_note_posts_to_current_request(self, mixin) -> None:
+        """public=False on an alias probes and writes the current key's request."""
+        mixin.jira.get.return_value = {"issueKey": "CC-5"}
+        mixin.jira.post.return_value = {
+            "id": "77",
+            "body": "note",
+            "public": False,
+            "author": {"displayName": "Agent"},
+        }
+
+        result = mixin.add_comment("OLD-12", "note", public=False)
+
+        probe_path = mixin.jira.get.call_args.args[0]
+        assert probe_path == "rest/servicedeskapi/request/CC-5"
+        mixin.jira.post.assert_called_once()
+        assert (
+            mixin.jira.post.call_args.args[0]
+            == "rest/servicedeskapi/request/CC-5/comment"
+        )
+        assert mixin.jira.post.call_args.kwargs["data"]["public"] is False
+        assert result["id"] == "77"
+        assert result["public"] is False
+        mixin.jira.issue_add_comment.assert_not_called()
+
+    def test_alias_non_request_posts_ordinary_comment_on_current_key(
+        self, mixin
+    ) -> None:
+        """A 404 probe for the current key posts an ordinary comment on it."""
+        mixin.jira.get.side_effect = HTTPError(response=Mock(status_code=404))
+        # Cloud posts ordinary comments through the v3 API.
+        mixin._post_api3 = Mock(
+            return_value={
+                "id": "78",
+                "body": "note",
+                "created": "2024-01-01T10:00:00.000+0000",
+                "author": {"displayName": "Agent"},
+            }
+        )
+
+        result = mixin.add_comment("OLD-12", "note", public=False)
+
+        assert mixin.jira.get.call_args.args[0] == "rest/servicedeskapi/request/CC-5"
+        mixin._post_api3.assert_called_once()
+        assert mixin._post_api3.call_args.args[0] == "issue/CC-5/comment"
+        mixin.jira.post.assert_not_called()
+        assert result["id"] == "78"
+
+    def test_unresolvable_key_fails_closed(self, mixin) -> None:
+        mixin.jira.issue.side_effect = HTTPError(response=Mock(status_code=500))
+        assert mixin._is_internal_only_project("OLD-12") is True
+
+    def test_unlisted_project_still_unguarded(self, mixin) -> None:
+        mixin.jira.issue.return_value = {
+            "key": "PROJ-1",
+            "fields": {"project": {"key": "PROJ"}},
+        }
+        assert mixin._is_internal_only_project("PROJ-1") is False
+
+
+def _comment_binding_fetcher(**config: Any) -> Any:
+    fetcher = JiraFetcher(
+        config=JiraConfig(
+            url="https://jira.example.test",
+            auth_type="pat",
+            personal_token="dummy",
+            **config,
+        )
+    )
+    backend = MagicMock(spec_set=["issue", "issue_get_comment", "issue_edit_comment"])
+    backend.issue.side_effect = lambda key, fields=None: {
+        "id": {"A-1": "100", "OTH-1": "300"}.get(key, "999"),
+        "key": key,
+        "fields": {"project": {"key": key.split("-")[0]}},
+    }
+    backend.issue_get_comment.return_value = {
+        "id": "900",
+        "self": "https://jira.example.test/rest/api/2/issue/200/comment/900",
+    }
+    backend.issue_edit_comment.return_value = {"id": "900", "body": "x"}
+    fetcher.jira = backend
+    return fetcher
+
+
+@pytest.mark.security_regression
+@pytest.mark.parametrize(
+    ("config", "issue_key"),
+    [
+        ({"projects_filter": "A"}, "A-1"),
+        ({"internal_only_projects": frozenset({"CC"})}, "OTH-1"),
+    ],
+    ids=["projects-filter", "internal-only"],
+)
+def test_edit_comment_refuses_a_comment_of_another_issue(config, issue_key) -> None:
+    fetcher = _comment_binding_fetcher(**config)
+
+    with pytest.raises(Exception, match="not found on issue"):
+        fetcher.edit_comment(issue_key, "900", "new text")
+
+    fetcher.jira.issue_edit_comment.assert_not_called()
+
+
+@pytest.mark.security_regression
+@pytest.mark.parametrize(
+    ("config", "issue_key"),
+    [
+        ({"projects_filter": "A"}, "A-1"),
+        ({"internal_only_projects": frozenset({"CC"})}, "OTH-1"),
+    ],
+    ids=["projects-filter", "internal-only"],
+)
+def test_delete_comment_refuses_a_comment_of_another_issue(config, issue_key) -> None:
+    fetcher = _comment_binding_fetcher(**config)
+    fetcher.jira.mock_add_spec(["issue", "issue_get_comment", "resource_url", "delete"])
+
+    with pytest.raises(ValueError, match="not found on issue"):
+        fetcher.delete_comment(issue_key, "900")
+
+    fetcher.jira.delete.assert_not_called()
+
+
+def test_edit_comment_on_its_own_issue_still_works() -> None:
+    fetcher = _comment_binding_fetcher(projects_filter="A")
+    fetcher.jira.issue_get_comment.return_value = {
+        "id": "900",
+        "self": "https://jira.example.test/rest/api/2/issue/100/comment/900",
+    }
+
+    fetcher.edit_comment("A-1", "900", "new text")
+
+    fetcher.jira.issue_edit_comment.assert_called_once()
+
+
+@pytest.mark.parametrize("restricted", [True, False])
+@pytest.mark.parametrize("cloud", [True, False])
+def test_stored_audience_in_issue_and_comment_results(
+    jira_fetcher: JiraFetcher, *, restricted: bool, cloud: bool
+) -> None:
+    """A requested restriction is no proof of what Jira saved."""
+    expected = {"type": "role", "value": "Support", "identifier": "8"}
+    record: dict[str, Any] = {"id": "42", "body": "Update"}
+    if restricted:
+        record["visibility"] = {**expected, "extra": "ignore"}
+    jira_fetcher.jira.get_issue.return_value = {
+        "id": "1",
+        "key": "OPS-8",
+        "fields": {"comment": {}},
+    }
+    jira_fetcher.jira.issue_get_comments.return_value = {"comments": [record]}
+    if cloud:
+        jira_fetcher._post_api3 = Mock(return_value=record)
+        jira_fetcher._put_api3 = Mock(return_value=record)
+    else:
+        jira_fetcher.config.url = "https://jira.example.org"
+        jira_fetcher.jira.issue_add_comment.return_value = record
+        jira_fetcher.jira.issue_edit_comment.return_value = record
+
+    requested = {"type": "group", "value": "Team"}
+    issue = jira_fetcher.get_issue("OPS-8", fields="comment")
+    for comment in (
+        issue.to_simplified_dict()["comments"][0],
+        issue.to_display_name_dict()["comments"][0],
+        jira_fetcher.get_issue_comments("OPS-8")[0],
+        jira_fetcher.add_comment("OPS-8", "Update", visibility=requested),
+        jira_fetcher.edit_comment("OPS-8", "42", "Update", visibility=requested),
+    ):
+        if restricted:
+            assert comment["visibility"] == expected
+        else:
+            assert "visibility" not in comment
+
+
+def _deployment_comments_mixin(jira_client, config):
+    """Build a CommentsMixin for the deletion tests.
+
+    ``JiraConfig.is_cloud`` is derived from the URL, so Cloud and Server/DC
+    variants are selected by passing a differently-hosted config rather than
+    by assigning to the read-only property.
+    """
+    mixin = CommentsMixin(config=config)
+    mixin.jira = jira_client.jira
+    mixin._clean_text = Mock(side_effect=lambda x: x)
+    return mixin
+
+
+@pytest.fixture
+def cloud_comments_mixin(jira_client, jira_config_factory):
+    """A CommentsMixin pointed at a Jira Cloud instance."""
+    return _deployment_comments_mixin(
+        jira_client, jira_config_factory(url="https://test.atlassian.net")
+    )
+
+
+@pytest.fixture
+def server_comments_mixin(jira_client, jira_config_factory):
+    """A CommentsMixin pointed at a Jira Server/DC instance."""
+    return _deployment_comments_mixin(
+        jira_client, jira_config_factory(url="https://jira.example.com")
+    )
+
+
+class TestDeleteComment:
+    """Tests for deleting a comment."""
+
+    def test_delete_comment_on_cloud_uses_v3(self, cloud_comments_mixin):
+        """Cloud deletions go through the v3 endpoint, like the other writes."""
+        cloud_comments_mixin._delete_api3 = Mock(return_value=None)
+
+        assert cloud_comments_mixin.delete_comment("PROJ-123", "10001") is True
+        cloud_comments_mixin._delete_api3.assert_called_once_with(
+            "issue/PROJ-123/comment/10001"
+        )
+
+    def test_delete_comment_on_server_uses_v2(self, server_comments_mixin):
+        """Server/DC has no v3 API, so the default resource URL is used."""
+        server_comments_mixin.jira.resource_url = Mock(
+            return_value="https://jira.local/rest/api/2/issue/PROJ-123/comment/10001"
+        )
+
+        assert server_comments_mixin.delete_comment("PROJ-123", "10001") is True
+        server_comments_mixin.jira.delete.assert_called_once_with(
+            "https://jira.local/rest/api/2/issue/PROJ-123/comment/10001"
+        )
+
+    def test_delete_comment_error_is_raised(self, cloud_comments_mixin):
+        """A failed deletion raises rather than reporting a silent success."""
+        cloud_comments_mixin._delete_api3 = Mock(side_effect=Exception("404 Not Found"))
+
+        with pytest.raises(Exception, match="Error deleting comment"):
+            cloud_comments_mixin.delete_comment("PROJ-123", "10001")

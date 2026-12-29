@@ -14,15 +14,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from mcp_atlassian import main
-from mcp_atlassian.utils.lifecycle import _shutdown_event
+from mcp_atlassian.utils import lifecycle
 
 
 class TestTransportLifecycleBehavior:
     """Test transport lifecycle behavior to prevent regression of issues #519 and #524."""
 
-    def setup_method(self):
-        """Reset state before each test."""
-        _shutdown_event.clear()
+    @pytest.fixture(autouse=True)
+    def _isolate_signals(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(lifecycle, "_shutdown_requested", False)
+        monkeypatch.setattr("mcp_atlassian.setup_signal_handlers", lambda: None)
 
     def test_all_transports_use_direct_execution(self):
         """Verify all transports use direct execution without stdin monitoring.
@@ -33,7 +34,9 @@ class TestTransportLifecycleBehavior:
         transports_to_test = ["stdio", "sse", "streamable-http"]
 
         for transport in transports_to_test:
-            with patch("asyncio.run") as mock_asyncio_run:
+            with patch(
+                "asyncio.run", side_effect=lambda coro: coro.close()
+            ) as mock_asyncio_run:
                 with patch.dict("os.environ", {"TRANSPORT": transport}, clear=False):
                     with (
                         patch(
@@ -133,7 +136,9 @@ class TestTransportLifecycleBehavior:
         ]
 
         for cli_transport, env_transport, _expected_transport in test_cases:
-            with patch("asyncio.run") as mock_asyncio_run:
+            with patch(
+                "asyncio.run", side_effect=lambda coro: coro.close()
+            ) as mock_asyncio_run:
                 env_vars = {}
                 if env_transport:
                     env_vars["TRANSPORT"] = env_transport
@@ -178,13 +183,13 @@ class TestTransportLifecycleBehavior:
                         )
 
     @pytest.mark.anyio
-    async def test_shutdown_event_handling(self):
+    async def test_shutdown_event_handling(self, monkeypatch):
         """Test that shutdown events are handled correctly for all transports."""
-        # Pre-set shutdown event
-        _shutdown_event.set()
+        # Pre-set the shutdown request
+        monkeypatch.setattr(lifecycle, "_shutdown_requested", True)
 
         async def mock_server(**kwargs):
-            # Should run even with shutdown event set
+            # Should run even with a shutdown request recorded
             return "completed"
 
         # Server runs directly now
@@ -199,7 +204,9 @@ class TestTransportLifecycleBehavior:
         This simulates running in Docker with -i flag where stdin is available
         but both components trying to read it causes conflicts.
         """
-        with patch("asyncio.run") as mock_asyncio_run:
+        with patch(
+            "asyncio.run", side_effect=lambda coro: coro.close()
+        ) as mock_asyncio_run:
             # Simulate Docker environment variables
             docker_env = {
                 "TRANSPORT": "stdio",
@@ -256,7 +263,7 @@ class TestRegressionPrevention:
     def test_signal_handlers_are_setup(self):
         """Verify signal handlers are properly configured."""
         with patch("mcp_atlassian.setup_signal_handlers") as mock_setup:
-            with patch("asyncio.run"):
+            with patch("asyncio.run", side_effect=lambda coro: coro.close()):
                 with patch("mcp_atlassian.servers.main.AtlassianMCP"):
                     with patch("sys.argv", ["mcp-atlassian"]):
                         try:

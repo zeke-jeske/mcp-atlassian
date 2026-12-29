@@ -7,12 +7,15 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import mcp.types
 import pytest
+import requests
 from fastmcp import Client, FastMCP
 from fastmcp.client import FastMCPTransport
 from fastmcp.exceptions import ToolError
 from starlette.requests import Request
 
+from mcp_atlassian.utils.media import AttachmentTooLargeError
 from src.mcp_atlassian.confluence import ConfluenceFetcher
 from src.mcp_atlassian.confluence.config import ConfluenceConfig
 from src.mcp_atlassian.models.confluence.page import ConfluencePage
@@ -225,15 +228,15 @@ def mock_base_confluence_config():
     )
 
 
-@pytest.fixture
-def test_confluence_mcp(mock_confluence_fetcher, mock_base_confluence_config):
-    """Create a test FastMCP instance with standard configuration."""
-
-    # Import and register tool functions (as they are in confluence.py)
+@pytest.fixture(scope="module")
+def confluence_sub_mcp() -> FastMCP:
+    """Register tools once, keeping the parent lifespan and client per test."""
     from src.mcp_atlassian.servers.confluence import (
         add_comment,
+        add_inline_comment,
         add_label,
         check_content_permissions,
+        copy_page,
         create_page,
         create_page_from_template,
         delete_attachment,
@@ -246,18 +249,72 @@ def test_confluence_mcp(mock_confluence_fetcher, mock_base_confluence_config):
         get_labels,
         get_page,
         get_page_children,
+        get_page_diff,
+        get_page_history,
         get_page_images,
+        get_page_restrictions,
         get_page_template,
+        get_page_views,
         get_space_page_tree,
         get_space_permissions,
         list_page_templates,
+        move_page,
+        reply_to_comment,
         search,
         search_user,
+        set_page_restrictions,
         update_page,
         update_page_section,
         upload_attachment,
         upload_attachments,
     )
+
+    confluence_sub_mcp = FastMCP(name="TestConfluenceSubMCP")
+    confluence_sub_mcp.add_tool(search)
+    confluence_sub_mcp.add_tool(get_page)
+    confluence_sub_mcp.add_tool(get_page_children)
+    confluence_sub_mcp.add_tool(get_page_diff)
+    confluence_sub_mcp.add_tool(get_page_history)
+    confluence_sub_mcp.add_tool(get_space_page_tree)
+    confluence_sub_mcp.add_tool(get_comments)
+    confluence_sub_mcp.add_tool(get_inline_comments)
+    confluence_sub_mcp.add_tool(add_comment)
+    confluence_sub_mcp.add_tool(reply_to_comment)
+    confluence_sub_mcp.add_tool(add_inline_comment)
+    confluence_sub_mcp.add_tool(get_labels)
+    confluence_sub_mcp.add_tool(add_label)
+    confluence_sub_mcp.add_tool(create_page)
+    confluence_sub_mcp.add_tool(update_page)
+    confluence_sub_mcp.add_tool(update_page_section)
+    confluence_sub_mcp.add_tool(delete_page)
+    confluence_sub_mcp.add_tool(move_page)
+    confluence_sub_mcp.add_tool(search_user)
+    confluence_sub_mcp.add_tool(set_page_restrictions)
+    confluence_sub_mcp.add_tool(upload_attachment)
+    confluence_sub_mcp.add_tool(upload_attachments)
+    confluence_sub_mcp.add_tool(get_attachments)
+    confluence_sub_mcp.add_tool(download_attachment)
+    confluence_sub_mcp.add_tool(download_content_attachments)
+    confluence_sub_mcp.add_tool(delete_attachment)
+    confluence_sub_mcp.add_tool(get_page_images)
+    confluence_sub_mcp.add_tool(get_page_restrictions)
+    confluence_sub_mcp.add_tool(check_content_permissions)
+    confluence_sub_mcp.add_tool(copy_page)
+    confluence_sub_mcp.add_tool(get_space_permissions)
+    confluence_sub_mcp.add_tool(list_page_templates)
+    confluence_sub_mcp.add_tool(get_page_template)
+    confluence_sub_mcp.add_tool(get_page_views)
+    confluence_sub_mcp.add_tool(create_page_from_template)
+    return confluence_sub_mcp
+
+
+@pytest.fixture
+def test_confluence_mcp(
+    mock_confluence_fetcher: MagicMock,
+    mock_base_confluence_config: ConfluenceConfig,
+    confluence_sub_mcp: FastMCP,
+) -> AtlassianMCP:
+    """Create a test FastMCP instance with standard configuration."""
 
     @asynccontextmanager
     async def test_lifespan(app: FastMCP) -> AsyncGenerator[MainAppContext, None]:
@@ -273,36 +330,6 @@ def test_confluence_mcp(mock_confluence_fetcher, mock_base_confluence_config):
         instructions="Test Confluence MCP Server",
         lifespan=test_lifespan,
     )
-
-    # Create and configure the sub-MCP for Confluence tools
-    confluence_sub_mcp = FastMCP(name="TestConfluenceSubMCP")
-    confluence_sub_mcp.add_tool(search)
-    confluence_sub_mcp.add_tool(get_page)
-    confluence_sub_mcp.add_tool(get_page_children)
-    confluence_sub_mcp.add_tool(get_space_page_tree)
-    confluence_sub_mcp.add_tool(get_comments)
-    confluence_sub_mcp.add_tool(get_inline_comments)
-    confluence_sub_mcp.add_tool(add_comment)
-    confluence_sub_mcp.add_tool(get_labels)
-    confluence_sub_mcp.add_tool(add_label)
-    confluence_sub_mcp.add_tool(create_page)
-    confluence_sub_mcp.add_tool(update_page)
-    confluence_sub_mcp.add_tool(update_page_section)
-    confluence_sub_mcp.add_tool(delete_page)
-    confluence_sub_mcp.add_tool(search_user)
-    confluence_sub_mcp.add_tool(upload_attachment)
-    confluence_sub_mcp.add_tool(upload_attachments)
-    confluence_sub_mcp.add_tool(get_attachments)
-    confluence_sub_mcp.add_tool(download_attachment)
-    confluence_sub_mcp.add_tool(download_content_attachments)
-    confluence_sub_mcp.add_tool(delete_attachment)
-    confluence_sub_mcp.add_tool(get_page_images)
-    confluence_sub_mcp.add_tool(check_content_permissions)
-    confluence_sub_mcp.add_tool(get_space_permissions)
-    confluence_sub_mcp.add_tool(list_page_templates)
-    confluence_sub_mcp.add_tool(get_page_template)
-    confluence_sub_mcp.add_tool(create_page_from_template)
-
     test_mcp.mount(confluence_sub_mcp, namespace="confluence")
 
     return test_mcp
@@ -329,11 +356,14 @@ def no_fetcher_test_confluence_mcp(mock_base_confluence_config):
         get_labels,
         get_page,
         get_page_children,
+        get_page_diff,
+        get_page_history,
         get_page_images,
         get_page_template,
         get_space_page_tree,
         get_space_permissions,
         list_page_templates,
+        move_page,
         search,
         search_user,
         update_page,
@@ -364,6 +394,8 @@ def no_fetcher_test_confluence_mcp(mock_base_confluence_config):
     confluence_sub_mcp.add_tool(search)
     confluence_sub_mcp.add_tool(get_page)
     confluence_sub_mcp.add_tool(get_page_children)
+    confluence_sub_mcp.add_tool(get_page_diff)
+    confluence_sub_mcp.add_tool(get_page_history)
     confluence_sub_mcp.add_tool(get_space_page_tree)
     confluence_sub_mcp.add_tool(get_comments)
     confluence_sub_mcp.add_tool(get_inline_comments)
@@ -374,6 +406,7 @@ def no_fetcher_test_confluence_mcp(mock_base_confluence_config):
     confluence_sub_mcp.add_tool(update_page)
     confluence_sub_mcp.add_tool(update_page_section)
     confluence_sub_mcp.add_tool(delete_page)
+    confluence_sub_mcp.add_tool(move_page)
     confluence_sub_mcp.add_tool(search_user)
     confluence_sub_mcp.add_tool(upload_attachment)
     confluence_sub_mcp.add_tool(upload_attachments)
@@ -511,6 +544,23 @@ async def test_search(client, mock_confluence_fetcher):
 
 
 @pytest.mark.anyio
+async def test_plain_search_keeps_one_literal_on_retry(
+    client: Client, mock_confluence_fetcher: MagicMock
+) -> None:
+    """Keep embedded quotes and a trailing backslash inside the term."""
+    term = '팀 "North"\\'
+    response = requests.Response()
+    response.status_code = 400
+    search = mock_confluence_fetcher.search
+    search.side_effect = [requests.HTTPError(response=response), []]
+    await client.call_tool("confluence_search", {"query": term})
+    assert [call.args[0] for call in search.call_args_list] == [
+        r'siteSearch ~ "팀 \"North\"\\"',
+        r'text ~ "팀 \"North\"\\"',
+    ]
+
+
+@pytest.mark.anyio
 async def test_search_returns_error_details(client, mock_confluence_fetcher):
     """Test that search tool failures preserve the original error message."""
     mock_confluence_fetcher.search.side_effect = RuntimeError(
@@ -525,7 +575,23 @@ async def test_search_returns_error_details(client, mock_confluence_fetcher):
 
 
 @pytest.mark.anyio
-async def test_get_page(client, mock_confluence_fetcher):
+async def test_move_page_failure_is_a_tool_error(client, mock_confluence_fetcher):
+    """A refused move must reach the client as an error, not as a JSON body."""
+    mock_confluence_fetcher.move_page.side_effect = Exception(
+        "Failed to move page 111: Confluence did not move page 111"
+    )
+
+    with pytest.raises(ToolError) as excinfo:
+        await client.call_tool(
+            "confluence_move_page",
+            {"page_id": "111", "target_space_key": "NEWSPACE"},
+        )
+
+    assert "Confluence did not move page 111" in str(excinfo.value)
+
+
+@pytest.mark.anyio
+async def test_get_page(client, mock_confluence_fetcher, confluence_sub_mcp):
     """Test the get_page tool with default parameters."""
     response = await client.call_tool("confluence_get_page", {"page_id": "123456"})
 
@@ -536,6 +602,13 @@ async def test_get_page(client, mock_confluence_fetcher):
     result_data = json.loads(response.content[0].text)
     assert "metadata" in result_data
     assert result_data["metadata"]["title"] == "Test Page Mock Title"
+    assert result_data["metadata"]["labels_checked"] is False
+    assert "labels" not in result_data["metadata"]
+    mock_confluence_fetcher.get_page_labels.assert_not_called()
+    page = await confluence_sub_mcp.get_tool("get_page")
+    option = page.parameters["properties"]["include_metadata"]
+    assert "separately" in option["description"]
+    assert "confluence_get_labels" in option["description"]
     assert "content" in result_data["metadata"]
     assert "value" in result_data["metadata"]["content"]
     assert "This is a test page content" in result_data["metadata"]["content"]["value"]
@@ -617,6 +690,54 @@ async def test_get_page_no_markdown(client, mock_confluence_fetcher):
     assert result_data["metadata"]["title"] == "Test Page HTML"
     assert result_data["metadata"]["content"] == "<p>HTML Content</p>"
     assert result_data["metadata"]["content_format"] == "storage"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", ["confluence_get_page", "confluence_get_page_history"])
+async def test_raw_storage_survives_mcp_serialization(
+    client, mock_confluence_fetcher, tool
+):
+    storage = '<ac:link><ri:user ri:userkey="alice" /></ac:link>'
+    page = ConfluencePage(
+        id="123456", title="Owners", content=storage, content_format="storage"
+    )
+    mock_confluence_fetcher.get_page_content.return_value = page
+    mock_confluence_fetcher.get_page_history.return_value = page
+    arguments = {"page_id": "123456", "convert_to_markdown": False}
+    if tool.endswith("history"):
+        arguments["version"] = 3
+    response = await client.call_tool(tool, arguments)
+    result = json.loads(response.content[0].text)
+    returned = result.get("metadata", result)
+    assert returned["content"] == {"value": storage, "format": "storage"}
+
+
+@pytest.mark.anyio
+async def test_child_metadata_failure(
+    client: Client, mock_confluence_fetcher: MagicMock
+) -> None:
+    """Keep listed children on a temporary outage."""
+    backend = object.__new__(confluence_server.ConfluenceFetcher)
+    backend.config = ConfluenceConfig(
+        url="https://site.atlassian.net", auth_type="basic"
+    )
+    backend.confluence = MagicMock()
+    listing = {
+        "results": [{"id": "42", "title": "Notes"}, {"id": "5", "type": "folder"}]
+    }
+    error = requests.Response()
+    error.status_code = 503
+    error._content = b"{}"
+    get = backend.confluence._session.get
+    get.side_effect = [MagicMock(json=lambda: listing), error]
+    mock_confluence_fetcher.get_page_children.side_effect = backend.get_page_children
+    request = client.call_tool("confluence_get_page_children", {"parent_id": "12"})
+    response = await request
+    assert response.content[0].type == "text"
+    data = json.loads(response.content[0].text)
+    assert [item["id"] for item in data["results"]] == ["42", "5"]
+    assert get.call_count == 2
+    assert get.call_args.kwargs["params"]["id"] == ["42"]
 
 
 @pytest.mark.anyio
@@ -755,7 +876,7 @@ async def test_add_comment(client, mock_confluence_fetcher):
     )
 
     mock_confluence_fetcher.add_comment.assert_called_once_with(
-        page_id="123456", content="Test comment content"
+        page_id="123456", content="Test comment content", content_format="markdown"
     )
 
     result_data = json.loads(response.content[0].text)
@@ -1042,7 +1163,11 @@ async def test_create_page_with_content_file(
     """content_file should load the body from disk and be passed to the fetcher."""
     body = "# Heading\n\nFrom a file."
     fp = tmp_path / "page.md"
-    fp.write_text(body, encoding="utf-8")
+    # write_bytes, not write_text: in text mode Windows translates "\n" to
+    # "\r\n" on write, but the server reads content_file in binary mode, so
+    # the body it loads would carry "\r\n" and never match this literal
+    # "\n"-only string.
+    fp.write_bytes(body.encode("utf-8"))
     monkeypatch.chdir(tmp_path)  # content_file is confined to the workspace
 
     await client.call_tool(
@@ -1365,6 +1490,90 @@ async def test_upload_attachment_base64(client, mock_confluence_fetcher):
 
 
 @pytest.mark.anyio
+async def test_upload_attachment_failure_message(client, mock_confluence_fetcher):
+    """A failed upload does not report success."""
+    mock_confluence_fetcher.upload_attachment.return_value = {
+        "success": False,
+        "error": "410 Client Error: Gone",
+    }
+
+    response = await client.call_tool(
+        "confluence_upload_attachment",
+        {"content_id": "123456", "file_path": "/path/to/test-file.txt"},
+    )
+
+    result_data = json.loads(response.content[0].text)
+    assert result_data["message"] == "Attachment upload failed"
+    assert result_data["attachment"]["error"] == "410 Client Error: Gone"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fetcher_result,expected_message",
+    [
+        pytest.param(
+            {
+                "success": True,
+                "content_id": "123456",
+                "total": 2,
+                "uploaded": [
+                    {"filename": "a.txt", "id": "att1"},
+                    {"filename": "b.txt", "id": "att2"},
+                ],
+                "failed": [],
+            },
+            "Uploaded 2 attachment(s) successfully",
+            id="all-uploaded",
+        ),
+        pytest.param(
+            {
+                "success": True,
+                "content_id": "123456",
+                "total": 2,
+                "uploaded": [{"filename": "a.txt", "id": "att1"}],
+                "failed": [{"filename": "b.txt", "error": "400 Client Error"}],
+            },
+            "Uploaded 1 of 2 attachment(s); 1 failed",
+            id="one-failed",
+        ),
+        pytest.param(
+            {
+                "success": False,
+                "content_id": "123456",
+                "total": 2,
+                "uploaded": [],
+                "failed": [
+                    {"filename": "a.txt", "error": "403 Client Error"},
+                    {"filename": "b.txt", "error": "403 Client Error"},
+                ],
+            },
+            "Uploaded 0 of 2 attachment(s); 2 failed",
+            id="all-failed",
+        ),
+        pytest.param(
+            {"success": False, "error": "No content ID provided"},
+            "Attachment upload failed",
+            id="rejected",
+        ),
+    ],
+)
+async def test_upload_attachments_message_counts_files(
+    client, mock_confluence_fetcher, fetcher_result, expected_message
+):
+    """The summary counts uploaded and failed files, not result keys."""
+    mock_confluence_fetcher.upload_attachments.return_value = fetcher_result
+
+    response = await client.call_tool(
+        "confluence_upload_attachments",
+        {"content_id": "123456", "file_paths": "a.txt,b.txt"},
+    )
+
+    result_data = json.loads(response.content[0].text)
+    assert result_data["message"] == expected_message
+    assert result_data["attachments"] == fetcher_result
+
+
+@pytest.mark.anyio
 async def test_upload_attachment_base64_allows_empty_content(
     client, mock_confluence_fetcher
 ):
@@ -1449,6 +1658,38 @@ async def test_delete_attachment(client, mock_confluence_fetcher):
     result_data = json.loads(response.content[0].text)
     assert result_data["message"] == "Attachment deleted successfully"
     assert result_data["attachment_id"] == "att123"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("site", "endpoint"),
+    [
+        ("https://docs.example.org", "/rest/api/content/att77"),
+        ("https://x.atlassian.net", "/wiki/api/v2/attachments/att77"),
+    ],
+)
+@pytest.mark.parametrize("status", [401, 403])
+async def test_refused_delete_reaches_client(
+    client: Client,
+    mock_confluence_fetcher: MagicMock,
+    site: str,
+    endpoint: str,
+    status: int,
+) -> None:
+    fetcher = object.__new__(ConfluenceFetcher)
+    fetcher.config = ConfluenceConfig(url=site, auth_type="basic")
+    fetcher.confluence = MagicMock()
+    denied = requests.Response()
+    denied.status_code = status
+    denied.reason = "Forbidden" if status == 403 else "Unauthorized"
+    fetcher.confluence._session.delete.return_value = denied
+    mock_confluence_fetcher.delete_attachment.side_effect = fetcher.delete_attachment
+
+    with pytest.raises(ToolError, match=rf"att77.*{status}"):
+        await client.call_tool(
+            "confluence_delete_attachment", {"attachment_id": "att77"}
+        )
+    fetcher.confluence._session.delete.assert_called_once_with(site + endpoint)
 
 
 @pytest.mark.anyio
@@ -1704,6 +1945,35 @@ async def test_get_page_images_size_limit(client, mock_confluence_fetcher):
 
 
 @pytest.mark.anyio
+async def test_download_attachment_stopped_at_limit_reports_bytes_read(
+    client, mock_confluence_fetcher
+):
+    """A download stopped at the limit is reported as too large, without a total size."""
+    mock_confluence_fetcher._v2_adapter = MagicMock()
+    mock_confluence_fetcher._v2_adapter.get_attachment_by_id.return_value = {
+        "title": "big.bin",
+        "extensions": {"mediaType": "application/octet-stream", "fileSize": 10},
+        "_links": {"download": "/download/attachments/123/big.bin"},
+    }
+    mock_confluence_fetcher._resolve_attachment_download_url.return_value = (
+        "https://example.atlassian.net/wiki/download/attachments/123/big.bin"
+    )
+    mock_confluence_fetcher.fetch_attachment_content.side_effect = (
+        AttachmentTooLargeError(30, 25)
+    )
+
+    response = await client.call_tool(
+        "confluence_download_attachment", {"attachment_id": "att123456789"}
+    )
+
+    result = json.loads(response.content[0].text)
+    assert result["success"] is False
+    assert result["bytes_read"] == 30
+    assert "file_size" not in result
+    assert "larger than the 50 MB inline limit" in result["error"]
+
+
+@pytest.mark.anyio
 async def test_get_page_images_fetch_failure(client, mock_confluence_fetcher):
     """Test graceful handling when fetch_attachment_content returns None."""
     mock_confluence_fetcher.get_content_attachments.return_value = {
@@ -1732,3 +2002,346 @@ async def test_get_page_images_fetch_failure(client, mock_confluence_fetcher):
     summary = json.loads(response.content[0].text)
     assert summary["downloaded"] == 0
     assert len(summary["failed"]) == 1
+
+
+def _three_small_attachments(media_type: str, suffix: str) -> dict:
+    return {
+        "success": True,
+        "content_id": "123",
+        "attachments": [
+            {
+                "id": f"att{i}",
+                "title": f"f{i}.{suffix}",
+                "type": "attachment",
+                "metadata": {"mediaType": media_type},
+                "extensions": {"mediaType": media_type, "fileSize": 400},
+                "_links": {"download": f"/download/attachments/123/f{i}.{suffix}"},
+            }
+            for i in range(3)
+        ],
+        "total": 3,
+        "start": 0,
+        "limit": 50,
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.security_regression
+@pytest.mark.parametrize(
+    ("tool", "media_type", "suffix"),
+    [
+        ("confluence_get_page_images", "image/png", "png"),
+        ("confluence_download_content_attachments", "application/pdf", "pdf"),
+    ],
+)
+async def test_multi_attachment_tools_stop_at_the_per_call_byte_limit(
+    client, mock_confluence_fetcher, monkeypatch, tool, media_type, suffix
+):
+    """Attachments past the per-call byte limit are reported, not downloaded."""
+    import sys
+
+    from src.mcp_atlassian.servers import confluence as confluence_server
+
+    media = sys.modules[confluence_server.fetch_and_encode_attachment.__module__]
+    monkeypatch.setattr(media, "ATTACHMENT_CALL_MAX_BYTES", 1000, raising=False)
+    mock_confluence_fetcher.get_content_attachments.return_value = (
+        _three_small_attachments(media_type, suffix)
+    )
+    mock_confluence_fetcher._resolve_attachment_download_url.side_effect = (
+        lambda url, **kwargs: url
+    )
+    mock_confluence_fetcher.fetch_attachment_content.return_value = b"x" * 400
+
+    response = await client.call_tool(tool, {"content_id": "123"})
+
+    summary = json.loads(response.content[0].text)
+    assert summary["downloaded"] == 2
+    assert [f["filename"] for f in summary["failed"]] == [f"f2.{suffix}"]
+    assert "for one call" in summary["failed"][0]["error"]
+    assert len(response.content) == 3
+    assert mock_confluence_fetcher.fetch_attachment_content.call_count == 2
+
+
+# --- one user lookup budget per tool call ---------------------------------------
+
+_MENTIONED_USERS = 150
+
+
+def _mentions_body() -> str:
+    links = "".join(
+        f'<ac:link><ri:user ri:account-id="acct-{i}" /></ac:link> '
+        for i in range(_MENTIONED_USERS)
+    )
+    return f"<p>{links}</p>"
+
+
+class _MentionBackend:
+    """Fake Confluence API whose every document mentions the same 150 users."""
+
+    url = "https://confluence.example.test"
+
+    def __init__(self) -> None:
+        self.lookups: list[str] = []
+
+    def _page(self, page_id: object = "1", **_: object) -> dict:
+        return {
+            "id": str(page_id),
+            "type": "page",
+            "title": f"Page {page_id}",
+            "space": {"key": "TEST"},
+            "version": {"number": 2},
+            "body": {"storage": {"value": _mentions_body()}},
+            "excerpt": _mentions_body(),
+        }
+
+    def get_page_by_id(self, page_id: object = "1", **kwargs: object) -> dict:
+        return self._page(page_id)
+
+    def get_page_by_title(self, *args: object, **kwargs: object) -> dict:
+        return self._page("2")
+
+    def get_page_child_by_type(self, *args: object, **kwargs: object) -> dict:
+        if kwargs.get("type") == "folder":
+            return {"results": []}
+        return {"results": [self._page(i) for i in range(3, 8)]}
+
+    def get_page_comments(self, *args: object, **kwargs: object) -> dict:
+        return {
+            "results": [
+                {**self._page(i), "type": "comment", "extensions": {"location": loc}}
+                for i, loc in ((10, "inline"), (11, "footer"), (12, "inline"))
+            ]
+        }
+
+    def cql(self, *args: object, **kwargs: object) -> dict:
+        return {
+            "results": [
+                {"content": self._page(i), "excerpt": _mentions_body()}
+                for i in range(20, 25)
+            ],
+            "size": 5,
+            "totalSize": 5,
+        }
+
+    def get_user_details_by_accountid(self, account_id: str, *a: object) -> dict:
+        self.lookups.append(account_id)
+        return {"displayName": f"Name {account_id}"}
+
+    def get_user_details_by_userkey(self, key: str, *a: object) -> dict:
+        self.lookups.append(key)
+        return {}
+
+    def get_user_details_by_username(self, name: str, *a: object) -> dict:
+        self.lookups.append(name)
+        return {}
+
+
+_CONVERTING_TOOLS = [
+    ("search", {"query": "type=page"}),
+    ("get_page", {"page_id": "1"}),
+    ("get_page", {"title": "Page", "space_key": "TEST"}),
+    ("get_page_children", {"parent_id": "1", "include_content": True}),
+    ("get_comments", {"page_id": "1"}),
+    ("get_inline_comments", {"page_id": "1"}),
+    ("get_page_history", {"page_id": "1", "version": 1}),
+    ("get_page_diff", {"page_id": "1", "from_version": 1, "to_version": 2}),
+]
+
+
+@pytest.mark.anyio
+@pytest.mark.security_regression
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    _CONVERTING_TOOLS,
+    ids=[f"{t}-{'-'.join(a)}" for t, a in _CONVERTING_TOOLS],
+)
+async def test_each_tool_call_has_one_user_lookup_budget(tool, args) -> None:
+    from fastmcp import Client
+    from fastmcp.client import FastMCPTransport
+
+    from mcp_atlassian.confluence import ConfluenceConfig, ConfluenceFetcher
+    from mcp_atlassian.servers.confluence import confluence_mcp
+
+    fetcher = ConfluenceFetcher(
+        config=ConfluenceConfig(
+            url=_MentionBackend.url, auth_type="pat", personal_token="dummy"
+        )
+    )
+    backend = _MentionBackend()
+    fetcher.confluence = backend
+    with patch(
+        "mcp_atlassian.servers.confluence.get_confluence_fetcher",
+        AsyncMock(return_value=fetcher),
+    ):
+        async with Client(transport=FastMCPTransport(confluence_mcp)) as client:
+            await client.call_tool(tool, args)
+
+    assert 0 < len(backend.lookups) <= 100
+    assert len(backend.lookups) == len(set(backend.lookups))
+
+
+_COMMENT_TOOLS = {
+    "confluence_add_comment": ("add_comment", {"page_id": "123456"}),
+    "confluence_reply_to_comment": ("reply_to_comment", {"comment_id": "999"}),
+    "confluence_add_inline_comment": (
+        "add_inline_comment",
+        {"page_id": "123456", "text_selection": "some text"},
+    ),
+}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tool",
+    [*_COMMENT_TOOLS, "confluence_get_inline_comments", "confluence_delete_page"],
+)
+@pytest.mark.parametrize("site", ["https://docs.atlassian.net", "https://docs.test"])
+@pytest.mark.parametrize("status", [401, 403])
+async def test_auth_failure_reaches_tool_client(
+    client: Client,
+    mock_confluence_fetcher: MagicMock,
+    tool: str,
+    site: str,
+    status: int,
+) -> None:
+    args = {"page_id": "123456"}
+    if tool in _COMMENT_TOOLS:
+        _, target = _COMMENT_TOOLS[tool]
+        args = {**target, "body": "<p>Hello</p>", "content_format": "storage"}
+
+    backend = object.__new__(confluence_server.ConfluenceFetcher)
+    backend.config = ConfluenceConfig(url=site, auth_type="basic")
+    backend.confluence = MagicMock()
+    refused = requests.Response()
+    refused.status_code = status
+    refused.reason = "Unauthorized" if status == 401 else "Forbidden"
+    refused._content = b"{}"
+    session = backend.confluence._session
+    session.get.return_value = session.post.return_value = refused
+    session.delete.return_value = refused
+    backend.confluence.remove_page.return_value = refused
+    backend.confluence.get_page_by_id.side_effect = requests.HTTPError(response=refused)
+    method = tool.removeprefix("confluence_")
+    getattr(mock_confluence_fetcher, method).side_effect = getattr(backend, method)
+
+    with pytest.raises(ToolError, match=rf"Authentication failed.*{status}"):
+        await client.call_tool(tool, args)
+
+
+@pytest.mark.anyio
+async def test_non_auth_comment_failure_keeps_json(
+    client: Client, mock_confluence_fetcher: MagicMock
+) -> None:
+    mock_confluence_fetcher.add_comment.side_effect = ValueError("Invalid markup")
+    response = await client.call_tool(
+        "confluence_add_comment", {"page_id": "123456", "body": "Hello"}
+    )
+    assert response.content[0].type == "text"
+    data = json.loads(response.content[0].text)
+    assert data["success"] is False
+    assert data["error"] == "Invalid markup"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool_name", sorted(_COMMENT_TOOLS))
+@pytest.mark.parametrize("content_format", [None, "markdown", "storage"])
+async def test_comment_tools_pass_content_format(
+    client, mock_confluence_fetcher, tool_name, content_format
+):
+    """Comment tools default to Markdown and pass the caller's format through."""
+    method_name, args = _COMMENT_TOOLS[tool_name]
+    method = getattr(mock_confluence_fetcher, method_name)
+    method.return_value.to_simplified_dict.return_value = {"id": "1"}
+    arguments = {**args, "body": "<b>bold</b> text"}
+    if content_format is not None:
+        arguments["content_format"] = content_format
+
+    response = await client.call_tool(tool_name, arguments)
+
+    assert json.loads(response.content[0].text)["success"] is True
+    assert method.call_args.kwargs["content"] == "<b>bold</b> text"
+    assert method.call_args.kwargs["content_format"] == (content_format or "markdown")
+
+
+@pytest.mark.anyio
+async def test_comment_tools_declare_content_format():
+    """Each comment tool's schema offers content_format, defaulting to markdown."""
+    from mcp_atlassian.servers.main import main_mcp
+
+    tools = {tool.name: tool for tool in await main_mcp.list_tools()}
+    for tool_name in _COMMENT_TOOLS:
+        schema = tools[tool_name].parameters
+        prop = schema["properties"]["content_format"]
+        assert prop["default"] == "markdown"
+        assert "'storage'" in prop["description"]
+        assert "content_format" not in schema.get("required", [])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("identifier", ["712020:abc", "alice"])
+async def test_restriction_identifiers(
+    client: Client, mock_confluence_fetcher: MagicMock, identifier: str
+) -> None:
+    fetcher = mock_confluence_fetcher
+    fetcher.config.is_cloud = ":" in identifier
+    restrictions = {"read": {"users": [identifier], "groups": []}}
+    fetcher.set_page_restrictions.return_value = restrictions
+    fetcher.get_page_restrictions.return_value = restrictions
+    await client.call_tool(
+        "confluence_set_page_restrictions", {"page_id": "1", "read_users": [identifier]}
+    )
+    assert fetcher.set_page_restrictions.call_args.kwargs["read_users"] == [identifier]
+    response = await client.call_tool(
+        "confluence_get_page_restrictions", {"page_id": "1"}
+    )
+    fetcher.get_page_restrictions.assert_called_once_with(page_id="1")
+    assert isinstance(response.content[0], mcp.types.TextContent)
+    assert json.loads(response.content[0].text) == restrictions
+
+
+@pytest.mark.anyio
+async def test_attachment_window_and_filter(
+    client: Client, mock_confluence_fetcher: MagicMock
+) -> None:
+    args = {
+        "content_id": "123",
+        "start": 5,
+        "limit": 2,
+        "filename": "a.png",
+        "media_type": "image/png",
+    }
+    await client.call_tool("confluence_get_attachments", args)
+    mock_confluence_fetcher.get_content_attachments.assert_called_once_with(**args)
+
+
+@pytest.mark.anyio
+async def test_view_error_preserves_page_id(
+    client: Client, mock_confluence_fetcher: MagicMock
+) -> None:
+    mock_confluence_fetcher.get_page_views.side_effect = ValueError(
+        "Missing page view count"
+    )
+    result = await client.call_tool("confluence_get_page_views", {"page_id": "123"})
+    assert isinstance(result.content[0], mcp.types.TextContent)
+    assert json.loads(result.content[0].text) == {
+        "page_id": "123",
+        "error": "Missing page view count",
+    }
+
+
+@pytest.mark.anyio
+async def test_copy_destination(
+    client: Client, mock_confluence_fetcher: MagicMock
+) -> None:
+    copy = mock_confluence_fetcher.copy_page
+    copy.return_value.to_simplified_dict.return_value = {"id": "321"}
+    args = {
+        "source_page_id": "123",
+        "destination_space_key": "DOC",
+        "new_title": "Copy",
+        "destination_parent_id": "456",
+    }
+    result = await client.call_tool("confluence_copy_page", args)
+    assert args.items() <= copy.call_args.kwargs.items()
+    assert isinstance(result.content[0], mcp.types.TextContent)
+    assert json.loads(result.content[0].text)["page"]["id"] == "321"

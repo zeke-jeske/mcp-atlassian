@@ -1,9 +1,13 @@
 """Main FastMCP server setup for Atlassian integration."""
 
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
+import re
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal, Optional
@@ -11,10 +15,19 @@ from urllib.parse import urlparse
 
 from fastmcp import FastMCP
 from fastmcp import settings as fastmcp_settings
-from fastmcp.exceptions import NotFoundError
+from fastmcp.exceptions import NotFoundError, ValidationError
 from fastmcp.server.event_store import EventStore
 from fastmcp.server.http import StarletteWithLifespan
 from fastmcp.tools import Tool as FastMCPTool
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.auth.provider import AccessToken as SDKAccessToken
+from mcp.types import (
+    CallToolRequest,
+    CallToolResult,
+    ListToolsRequest,
+    ListToolsResult,
+    ServerResult,
+)
 from mcp.types import Tool as MCPTool
 from starlette.middleware import Middleware
 from starlette.requests import Request
@@ -22,11 +35,27 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from mcp_atlassian.confluence.config import ConfluenceConfig
+from mcp_atlassian.exceptions import MissingServiceConfigurationError
 from mcp_atlassian.jira.config import JiraConfig
+from mcp_atlassian.servers import compact
+from mcp_atlassian.servers.async_utils import (
+    URL_CHECK_BUSY_MESSAGE,
+    UrlCheckBusy,
+    run_url_check,
+)
+from mcp_atlassian.utils.credential_command import (
+    deferred_pat_outranks,
+    get_resolver,
+)
 from mcp_atlassian.utils.env import is_env_truthy
-from mcp_atlassian.utils.environment import get_available_services
-from mcp_atlassian.utils.io import is_read_only_mode
-from mcp_atlassian.utils.logging import mask_sensitive
+from mcp_atlassian.utils.environment import (
+    get_available_services,
+    get_missing_service_settings,
+)
+from mcp_atlassian.utils.io import (
+    configure_file_root_for_transport,
+    is_read_only_mode,
+)
 from mcp_atlassian.utils.oauth import (
     CLOUD_AUTHORIZE_URL,
     CLOUD_TOKEN_URL,
@@ -39,7 +68,7 @@ from mcp_atlassian.utils.toolsets import (
     get_enabled_toolsets,
     should_include_tool_by_toolset,
 )
-from mcp_atlassian.utils.urls import is_atlassian_cloud_url, validate_url_for_ssrf
+from mcp_atlassian.utils.urls import is_atlassian_cloud_url
 
 from .client_storage import build_oauth_client_storage_from_env
 from .confluence import confluence_mcp
@@ -135,13 +164,42 @@ async def health_check(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
+def _skipped_services_notice(
+    skipped_services: list[str], *, is_stdio: bool
+) -> str | None:
+    """Tell the client which services lack settings, by name and without values."""
+    notices = []
+    for service in skipped_services:
+        # Over HTTP a site alone can be deliberate: clients send credentials later.
+        missing = get_missing_service_settings(
+            service, site_alone_is_incomplete=is_stdio
+        )
+        if missing:
+            notices.append(
+                f"{service.title()} was skipped at startup because its "
+                f"configuration is incomplete. Missing: {', '.join(missing)}."
+            )
+    if not notices:
+        return None
+    notices.append(
+        "Add what is missing to the MCP server's environment and restart it."
+    )
+    return " ".join(notices)
+
+
 @asynccontextmanager
 async def main_lifespan(app: FastMCP[MainAppContext]) -> AsyncIterator[dict[str, Any]]:
     logger.info("Main Atlassian MCP server lifespan starting...")
     services = get_available_services()
+    resolver = get_resolver()
+    has_deferred_jira_auth = resolver.has_deferred_credentials("jira")
+    has_deferred_confluence_auth = resolver.has_deferred_credentials("confluence")
     read_only = is_read_only_mode()
     enabled_tools = get_enabled_tools()
     enabled_toolsets = get_enabled_toolsets()
+    profile = os.getenv("TOOL_LIST_PROFILE", "").strip().lower()
+    if profile and profile != "compact":
+        logger.warning("Unknown TOOL_LIST_PROFILE, listing all permitted tools.")
 
     loaded_jira_config: JiraConfig | None = None
     loaded_confluence_config: ConfluenceConfig | None = None
@@ -158,6 +216,11 @@ async def main_lifespan(app: FastMCP[MainAppContext]) -> AsyncIterator[dict[str,
                 logger.warning(
                     "Jira URL found, but authentication is not fully configured. Jira tools will be unavailable."
                 )
+        except ValueError as e:
+            if has_deferred_jira_auth:
+                logger.info("Jira credential resolution deferred until first use.")
+            else:
+                logger.error(f"Failed to load Jira configuration: {e}", exc_info=True)
         except Exception as e:
             logger.error(f"Failed to load Jira configuration: {e}", exc_info=True)
 
@@ -173,19 +236,66 @@ async def main_lifespan(app: FastMCP[MainAppContext]) -> AsyncIterator[dict[str,
                 logger.warning(
                     "Confluence URL found, but authentication is not fully configured. Confluence tools will be unavailable."
                 )
+        except ValueError as e:
+            if has_deferred_confluence_auth:
+                logger.info(
+                    "Confluence credential resolution deferred until first use."
+                )
+            else:
+                logger.error(
+                    f"Failed to load Confluence configuration: {e}", exc_info=True
+                )
         except Exception as e:
             logger.error(f"Failed to load Confluence configuration: {e}", exc_info=True)
+
+    # A deferred credential wins when nothing loaded eagerly, or when it would
+    # have outranked what did load (Server/DC personal tokens beat Basic and
+    # OAuth in from_env, but a deferred one is invisible to it at startup).
+    deferred_jira_wins = has_deferred_jira_auth and (
+        loaded_jira_config is None
+        or deferred_pat_outranks(
+            "jira",
+            is_cloud=loaded_jira_config.is_cloud,
+            auth_type=loaded_jira_config.auth_type,
+        )
+    )
+    deferred_confluence_wins = has_deferred_confluence_auth and (
+        loaded_confluence_config is None
+        or deferred_pat_outranks(
+            "confluence",
+            is_cloud=loaded_confluence_config.is_cloud,
+            auth_type=loaded_confluence_config.auth_type,
+        )
+    )
 
     app_context = MainAppContext(
         full_jira_config=loaded_jira_config,
         full_confluence_config=loaded_confluence_config,
+        has_deferred_jira_auth=deferred_jira_wins,
+        has_deferred_confluence_auth=deferred_confluence_wins,
         read_only=read_only,
         enabled_tools=enabled_tools,
         enabled_toolsets=enabled_toolsets,
+        compact_tool_list=profile == "compact",
     )
     logger.info(f"Read-only mode: {'ENABLED' if read_only else 'DISABLED'}")
     logger.info(f"Enabled tools filter: {enabled_tools or 'All tools enabled'}")
     logger.info(f"Enabled toolsets filter: {sorted(enabled_toolsets)}")
+
+    skipped_services = []
+    if loaded_jira_config is None and not has_deferred_jira_auth:
+        skipped_services.append("jira")
+    if loaded_confluence_config is None and not has_deferred_confluence_auth:
+        skipped_services.append("confluence")
+    notice = _skipped_services_notice(
+        skipped_services, is_stdio=getattr(app, "_is_stdio", False) is True
+    )
+    original_instructions = app.instructions
+    if notice:
+        logger.warning(notice)
+        app.instructions = (
+            f"{original_instructions}\n\n{notice}" if original_instructions else notice
+        )
 
     try:
         yield {"app_lifespan_context": app_context}
@@ -193,6 +303,7 @@ async def main_lifespan(app: FastMCP[MainAppContext]) -> AsyncIterator[dict[str,
         logger.error(f"Error during lifespan: {e}", exc_info=True)
         raise
     finally:
+        app.instructions = original_instructions
         logger.info("Main Atlassian MCP server lifespan shutting down...")
         # Perform any necessary cleanup here
         try:
@@ -210,6 +321,22 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
     """Custom FastMCP server class for Atlassian integration with tool filtering."""
 
     _active_streamable_http_path: str | None = None
+    _is_stdio: bool = False
+
+    async def run_stdio_async(
+        self,
+        show_banner: bool = True,
+        log_level: str | None = None,
+        stateless: bool = False,
+    ) -> None:
+        """Require a service on stdio, where clients cannot send HTTP auth headers."""
+        if not any(get_available_services().values()):
+            raise MissingServiceConfigurationError(
+                "Set JIRA_URL or CONFLUENCE_URL (or ATLASSIAN_CLOUD_ID for a scoped "
+                "API token) and the corresponding credentials."
+            )
+        self._is_stdio = True
+        await super().run_stdio_async(show_banner, log_level, stateless)
 
     @staticmethod
     def _normalize_http_path(path: str) -> str:
@@ -226,6 +353,12 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
             return self._active_streamable_http_path
         return self._normalize_http_path(fastmcp_settings.streamable_http_path)
 
+    def _app_context(self) -> MainAppContext | None:
+        lifespan = self._mcp_server.request_context.lifespan_context
+        return (
+            lifespan.get("app_lifespan_context") if isinstance(lifespan, dict) else None
+        )
+
     def _tool_filter_context(self) -> dict[str, Any] | None:
         """Gather the per-request tool-enablement context (read-only mode, enabled
         tools/toolsets, service availability) from the lifespan/request context.
@@ -236,12 +369,7 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
         if req_context is None or req_context.lifespan_context is None:
             return None
 
-        lifespan_ctx_dict = req_context.lifespan_context
-        app_lifespan_state: MainAppContext | None = (
-            lifespan_ctx_dict.get("app_lifespan_context")
-            if isinstance(lifespan_ctx_dict, dict)
-            else None
-        )
+        app_lifespan_state = self._app_context()
         read_only = (
             getattr(app_lifespan_state, "read_only", False)
             if app_lifespan_state
@@ -338,9 +466,11 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
         if app_lifespan_state:
             jira_available = (
                 app_lifespan_state.full_jira_config is not None
+                or app_lifespan_state.has_deferred_jira_auth
             ) or header_based_services.get("jira", False)
             confluence_available = (
                 app_lifespan_state.full_confluence_config is not None
+                or app_lifespan_state.has_deferred_confluence_auth
             ) or header_based_services.get("confluence", False)
             if is_jira_tool and not jira_available:
                 return False
@@ -355,8 +485,54 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
                 return False
         return True
 
-    async def _list_tools_mcp(self) -> list[MCPTool]:
-        # Filter tools based on enabled_tools, read_only mode, and service configuration from the lifespan context.
+    def _setup_handlers(self) -> None:
+        """Shorten the wire response after the SDK has cached all target schemas."""
+        super()._setup_handlers()
+        handlers = self._mcp_server.request_handlers
+        list_all = handlers[ListToolsRequest]
+
+        async def list_tools(request: ListToolsRequest | None) -> ServerResult:
+            result = await list_all(request)
+            # The SDK also calls this handler with None on a schema cache miss.
+            if request is not None and isinstance(result.root, ListToolsResult):
+                state = self._app_context()
+                if state and state.compact_tool_list:
+                    tools = result.root.tools
+                    permitted = [t for t in tools if t.name not in compact.HELPERS]
+                    visible = compact.PINNED | compact.HELPERS
+                    short = [t for t in tools if t.name in visible]
+                    # When filters leave few tools, the helpers would make the
+                    # list no shorter. List the tools themselves instead.
+                    # Clients that cached the helpers can still call them.
+                    result.root.tools = (
+                        short if len(short) < len(permitted) else permitted
+                    )
+            return result
+
+        handlers[ListToolsRequest] = list_tools
+
+    async def _permitted_tools(self, ctx: dict[str, Any]) -> list[FastMCPTool]:
+        all_tools = await self.list_tools()
+        logger.debug(
+            f"Aggregated {len(all_tools)} tools before filtering: "
+            f"{[tool.name for tool in all_tools]}"
+        )
+        allowed = []
+        for tool in all_tools:
+            if self._is_tool_enabled(tool.name, tool, ctx):
+                allowed.append(tool)
+            else:
+                logger.debug(f"Excluding tool '{tool.name}' (filtered)")
+        return allowed
+
+    @staticmethod
+    def _describe(tool: FastMCPTool) -> MCPTool:
+        # The sanitizer edits nested properties. Keep the mounted schema intact.
+        descriptor = tool.to_mcp_tool(name=tool.name).model_copy(deep=True)
+        return _sanitize_schema_for_compatibility(descriptor)
+
+    async def _list_tools_mcp(self) -> list[MCPTool]:  # type: ignore[override]
+        # Use the SDK's list return type so a refresh replaces the schema cache.
         ctx = self._tool_filter_context()
         if ctx is None:
             logger.warning(
@@ -364,21 +540,14 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
             )
             return []
 
-        all_tools: list[FastMCPTool] = await self.list_tools()
-        logger.debug(
-            f"Aggregated {len(all_tools)} tools before filtering: "
-            f"{[tool.name for tool in all_tools]}"
-        )
-
-        filtered_tools: list[MCPTool] = []
-        for tool_obj in all_tools:
-            registered_name = tool_obj.name
-            if not self._is_tool_enabled(registered_name, tool_obj, ctx):
-                logger.debug(f"Excluding tool '{registered_name}' (filtered)")
-                continue
-            mcp_tool = tool_obj.to_mcp_tool(name=registered_name)
-            _sanitize_schema_for_compatibility(mcp_tool)
-            filtered_tools.append(mcp_tool)
+        allowed = await self._permitted_tools(ctx)
+        filtered_tools = [self._describe(t) for t in allowed]
+        state = ctx["app_lifespan_state"]
+        if state and state.compact_tool_list:
+            permitted = {t.name for t in allowed}
+            for descriptor in filtered_tools:
+                compact.restrict_references(descriptor, permitted)
+            filtered_tools.extend(compact.helpers(allowed, filtered_tools))
 
         logger.debug(
             f"_list_tools_mcp: Total tools after filtering: {len(filtered_tools)}"
@@ -393,15 +562,43 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
         # byte-identical messages here (no exists-but-disabled leak), decoupled from
         # upstream's error format (FastMCP uses a repr-quoted name).
         ctx = self._tool_filter_context()
-        if ctx is not None:
-            tool_obj = await self.get_tool(key)
-            if (
-                tool_obj is None
-                or not self._is_tool_authorized(key, tool_obj, ctx)
-                or not self._is_tool_supported_on_deployment(tool_obj, ctx)
-            ):
-                raise NotFoundError(f"Unknown tool: {key}")
-        return await super()._call_tool_mcp(key, arguments)
+        if ctx is None:
+            return await super()._call_tool_mcp(key, arguments)
+        state = ctx["app_lifespan_state"]
+        if key in compact.HELPERS and state and state.compact_tool_list:
+            allowed = await self._permitted_tools(ctx)
+            if key == compact.SEARCH:
+                return await compact.search(allowed, arguments, self._describe)
+            # Reuse the SDK's validation and result handling for the target
+            # without creating a new session or changing the request context.
+            request = compact.resolve(allowed, key, arguments, self._describe)
+            if isinstance(request, CallToolResult):
+                return request
+            handler = self._mcp_server.request_handlers[CallToolRequest]
+            return (await handler(request)).root
+
+        tool_obj = await self.get_tool(key)
+        if (
+            tool_obj is None
+            or not self._is_tool_authorized(key, tool_obj, ctx)
+            or not self._is_tool_supported_on_deployment(tool_obj, ctx)
+        ):
+            message = f"Unknown tool: {key}"
+            raise NotFoundError(message)
+        try:
+            return await super()._call_tool_mcp(key, arguments)
+        except ValidationError as exc:
+            # The SDK turns exceptions into text at the call boundary. Handle
+            # argument validation here, while it is distinct from service errors.
+            if not state or not state.compact_tool_list:
+                raise
+            permitted = {t.name for t in await self._permitted_tools(ctx)}
+            if key not in permitted:
+                raise
+            descriptor = compact.restrict_references(
+                self._describe(tool_obj), permitted
+            )
+            return compact.argument_error(descriptor, str(exc))
 
     def http_app(
         self,
@@ -416,13 +613,38 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
         allowed_hosts: list[str] | None = None,
         allowed_origins: list[str] | None = None,
     ) -> StarletteWithLifespan:
+        # The CLI sets the file-path boundary before starting, but an ASGI
+        # server that imports this app directly (``uvicorn module:app``) never
+        # runs the CLI. Every HTTP app serves remote callers, so set the
+        # remote boundary here as well; it raises on a root/home directory.
+        configure_file_root_for_transport(
+            "sse" if transport == "sse" else "streamable-http"
+        )
+        host_origin_protection, allowed_origins = _host_origin_defaults(
+            host_origin_protection, allowed_origins
+        )
         final_path = path
-        if transport == "streamable-http":
+        auth_paths: frozenset[str]
+        auth_mounts: frozenset[str] = frozenset()
+        if transport in ("http", "streamable-http"):
             configured_path = path or fastmcp_settings.streamable_http_path
             final_path = self._normalize_http_path(configured_path)
             self._active_streamable_http_path = final_path
+            auth_paths = frozenset({final_path})
+        else:
+            sse_path = self._normalize_http_path(path or fastmcp_settings.sse_path)
+            message_path = self._normalize_http_path(fastmcp_settings.message_path)
+            auth_paths = frozenset({sse_path})
+            # FastMCP serves the SSE message endpoint through a Starlette Mount,
+            # which accepts every method and every sub-path.
+            auth_mounts = frozenset({message_path})
 
-        user_token_mw = Middleware(UserTokenMiddleware, mcp_server_ref=self)
+        user_token_mw = Middleware(
+            UserTokenMiddleware,
+            mcp_server_ref=self,
+            auth_paths=auth_paths,
+            auth_mounts=auth_mounts,
+        )
         final_middleware_list = [user_token_mw]
         if middleware:
             final_middleware_list.extend(middleware)
@@ -441,6 +663,125 @@ class AtlassianMCP(ErrorPreservingFastMCP[MainAppContext]):
         return app
 
 
+# Browser origins on this machine. "[[]" is fnmatch for a literal "[".
+_LOCAL_ORIGINS = (
+    "http://localhost:*",
+    "https://localhost:*",
+    "http://127.0.0.1:*",
+    "https://127.0.0.1:*",
+    "http://[[]::1]:*",
+    "https://[[]::1]:*",
+)
+
+
+def _host_origin_defaults(
+    requested: bool | Literal["auto"] | None,
+    allowed_origins: list[str] | None,
+) -> tuple[bool | Literal["auto"] | None, list[str] | None]:
+    """Return the Host/Origin protection and origin allowlist for an HTTP app.
+
+    FastMCP checks Host and Origin only when asked to. When header-less
+    requests are served with the operator's global credentials
+    (``ALLOW_GLOBAL_CRED_FALLBACK`` or ``IGNORE_HEADER_AUTH``), a page in a
+    browser that can reach the listener could act with those credentials.
+    There the default becomes FastMCP's ``"auto"`` mode with an explicit
+    origin allowlist: a request that carries an ``Origin`` header must come
+    from a local origin or one the operator listed, on every address, while
+    the ``Host`` check stays on loopback requests so a proxied or container
+    bind keeps working. Requests without ``Origin`` (MCP clients, proxies)
+    are unaffected. An explicit ``FASTMCP_HTTP_HOST_ORIGIN_PROTECTION`` or a
+    protection value other than the off default is kept as given.
+
+    Args:
+        requested: The protection passed to ``http_app``. ``run_async`` passes
+            the resolved FastMCP setting, so ``False`` can mean "not set".
+        allowed_origins: The origin allowlist passed to ``http_app``.
+
+    Returns:
+        The protection and origin allowlist to pass to FastMCP.
+    """
+    if requested not in (None, False):
+        return requested, allowed_origins
+    if "http_host_origin_protection" in fastmcp_settings.model_fields_set:
+        return requested, allowed_origins
+    if not (
+        is_env_truthy("ALLOW_GLOBAL_CRED_FALLBACK")
+        or is_env_truthy("IGNORE_HEADER_AUTH")
+    ):
+        return requested, allowed_origins
+    configured = (
+        allowed_origins
+        if allowed_origins is not None
+        else fastmcp_settings.http_allowed_origins
+    )
+    return "auto", [*(configured or []), *_LOCAL_ORIGINS]
+
+
+def _route_path(scope: Scope) -> str:
+    """Return the path the Starlette router matches for ``scope``.
+
+    Starlette strips ``root_path`` (set by ``uvicorn --root-path`` or a parent
+    ``Mount``) from ``path`` before routing, so the auth gate must compare the
+    same stripped path; otherwise ``/prefix/mcp`` is routed to ``/mcp`` while
+    the gate sees ``/prefix/mcp`` and lets it through. This mirrors
+    ``starlette._utils.get_route_path``.
+    """
+    path: str = scope.get("path", "")
+    root_path: str = scope.get("root_path", "") or ""
+    if not root_path or not path.startswith(root_path):
+        return path
+    if path == root_path:
+        return ""
+    if path[len(root_path)] == "/":
+        return path[len(root_path) :]
+    return path
+
+
+# Keys the session-owner fingerprint of header credentials. Sessions live in
+# this process only, so a per-process key is enough.
+_PRINCIPAL_KEY = secrets.token_bytes(32)
+
+
+def _header_principal(state: dict[str, Any]) -> AuthenticatedUser | None:
+    """Return the caller that a request's header credentials identify.
+
+    The MCP SDK records ``scope["user"]`` when a transport session opens and
+    answers "session not found" to any later request whose user differs, so
+    one caller cannot end or post into another caller's session. Header
+    credentials are not checked here (the upstream checks them), so the
+    identity is a keyed fingerprint of the secrets themselves, never the
+    secrets. URLs and the cloud ID are routing, not identity, and are left out.
+    """
+    auth_type = state.get("user_atlassian_auth_type")
+    if not auth_type:
+        return None
+    service = state.get("atlassian_service_headers") or {}
+    material = json.dumps(
+        [
+            auth_type,
+            state.get("user_atlassian_token"),
+            state.get("user_atlassian_email"),
+            state.get("user_atlassian_api_token"),
+            service.get("X-Atlassian-Jira-Personal-Token"),
+            service.get("X-Atlassian-Confluence-Personal-Token"),
+        ]
+    )
+    subject = hmac.new(_PRINCIPAL_KEY, material.encode(), hashlib.sha256).hexdigest()
+    return AuthenticatedUser(
+        SDKAccessToken(
+            token="",  # noqa: S106 - no token is exposed through the user
+            client_id="mcp-atlassian-header",
+            scopes=[],
+            subject=subject,
+        )
+    )
+
+
+# Atlassian cloud IDs are UUIDs. Allow letters, digits and hyphens only, so a
+# header value cannot add path segments, a query or a fragment to the API URL.
+_CLOUD_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,127}")
+
+
 class UserTokenMiddleware:
     """ASGI-compliant middleware to extract Atlassian user tokens/credentials.
 
@@ -449,10 +790,26 @@ class UserTokenMiddleware:
     """
 
     def __init__(
-        self, app: ASGIApp, mcp_server_ref: Optional["AtlassianMCP"] = None
+        self,
+        app: ASGIApp,
+        mcp_server_ref: Optional["AtlassianMCP"] = None,
+        auth_paths: frozenset[str] | None = None,
+        auth_mounts: frozenset[str] | None = None,
     ) -> None:
+        """Initialize the middleware.
+
+        Args:
+            app: The downstream ASGI application.
+            mcp_server_ref: The MCP server, used to resolve the transport path.
+            auth_paths: Transport paths that require authentication for every
+                HTTP method. Defaults to the streamable HTTP path.
+            auth_mounts: Transport mount points that require authentication for
+                every HTTP method on the mount path and all of its sub-paths.
+        """
         self.app = app
         self.mcp_server_ref = mcp_server_ref
+        self.auth_paths = auth_paths
+        self.auth_mounts = auth_mounts or frozenset()
         if not self.mcp_server_ref:
             logger.warning(
                 "UserTokenMiddleware initialized without mcp_server_ref. "
@@ -494,7 +851,7 @@ class UserTokenMiddleware:
             and self.mcp_server_ref
             and self._should_process_auth(scope_copy)
         ):
-            self._process_authentication_headers(scope_copy)
+            await self._process_authentication_headers(scope_copy)
 
         # Create wrapped send function to handle client disconnections gracefully
         async def safe_send(message: Message) -> None:
@@ -510,6 +867,17 @@ class UserTokenMiddleware:
             except Exception:
                 # Re-raise unexpected errors
                 raise
+
+        # Address-check capacity is a server limit, not an auth failure: a 401
+        # could make a client drop its stored credentials.
+        if scope_copy["state"].get("url_check_busy"):
+            await self._send_json_error_response(
+                safe_send,
+                503,
+                URL_CHECK_BUSY_MESSAGE,
+                extra_headers=[(b"retry-after", b"1")],
+            )
+            return
 
         # Check for auth errors and return 401 before calling app
         auth_error = scope_copy["state"].get("auth_validation_error")
@@ -541,11 +909,46 @@ class UserTokenMiddleware:
             )
             return  # Don't call self.app - request is rejected
 
+        # Bind transport sessions to the header credential. With an OAuth
+        # provider the user comes from its verified token only: a header
+        # identity must never stand in for a token the provider refused.
+        if (
+            not ignore_header_auth
+            and "user" not in scope_copy
+            and self.mcp_server_ref is not None
+            and getattr(self.mcp_server_ref, "auth", None) is None
+        ):
+            principal = _header_principal(scope_copy["state"])
+            if principal is not None:
+                scope_copy["user"] = principal
+
         # Call the next application with modified scope and safe send wrapper
-        await self.app(scope_copy, receive, safe_send)
+        try:
+            await self.app(scope_copy, receive, safe_send)
+        finally:
+            self._close_request_fetchers(scope_copy["state"])
+
+    def _close_request_fetchers(self, state: dict[str, Any]) -> None:
+        """Close request-scoped Jira/Confluence fetchers after the response."""
+        # close() only releases the connection pool; dropping the fetcher from
+        # state releases the Session that still holds its auth and headers.
+        for state_key in ("jira_fetcher", "confluence_fetcher"):
+            fetcher = state.pop(state_key, None)
+            close = getattr(fetcher, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    logger.debug(
+                        f"Error closing {state_key} after request", exc_info=True
+                    )
 
     async def _send_json_error_response(
-        self, send: Send, status_code: int, error_message: str
+        self,
+        send: Send,
+        status_code: int,
+        error_message: str,
+        extra_headers: list[tuple[bytes, bytes]] | None = None,
     ) -> None:
         """Send a JSON error response via ASGI protocol.
 
@@ -553,6 +956,7 @@ class UserTokenMiddleware:
             send: ASGI send callable (should be safe_send wrapper).
             status_code: HTTP status code (e.g., 401).
             error_message: Error message to include in JSON body.
+            extra_headers: Additional response headers.
         """
         body = json.dumps({"error": error_message}).encode("utf-8")
         await send(
@@ -562,26 +966,43 @@ class UserTokenMiddleware:
                 "headers": [
                     (b"content-type", b"application/json"),
                     (b"content-length", str(len(body)).encode("ascii")),
+                    *(extra_headers or []),
                 ],
             }
         )
         await send({"type": "http.response.body", "body": body})
 
     def _should_process_auth(self, scope: Scope) -> bool:
-        """Check if this request should be processed for authentication."""
-        if not self.mcp_server_ref or scope.get("method") != "POST":
+        """Check if this request targets an MCP transport endpoint.
+
+        The check is by path only. Every HTTP method the transport routes accept
+        (GET, HEAD, POST, PUT, DELETE, OPTIONS, ...) is authenticated the same way.
+        """
+        if not self.mcp_server_ref:
             return False
 
         try:
-            mcp_path = self.mcp_server_ref.get_streamable_http_path()
-            request_path = AtlassianMCP._normalize_http_path(scope.get("path", ""))
-            return request_path == mcp_path
+            request_path = AtlassianMCP._normalize_http_path(_route_path(scope))
+            auth_paths = self.auth_paths
+            if auth_paths is None:
+                auth_paths = frozenset({self.mcp_server_ref.get_streamable_http_path()})
+            if request_path in auth_paths:
+                return True
+            return any(
+                request_path == mount
+                or request_path.startswith(f"{mount.rstrip('/')}/")
+                for mount in self.auth_mounts
+            )
         except (AttributeError, ValueError) as e:
             logger.warning(f"Error checking auth path: {e}")
             return False
 
-    def _process_authentication_headers(self, scope: Scope) -> None:
-        """Process authentication headers and store in scope state."""
+    async def _process_authentication_headers(self, scope: Scope) -> None:
+        """Process authentication headers and store in scope state.
+
+        URL headers are checked only when the request carries a credential,
+        and their DNS check runs in a worker thread, off the event loop.
+        """
         try:
             # Parse headers from scope (headers are byte tuples per ASGI spec)
             headers = dict(scope.get("headers", []))
@@ -620,9 +1041,20 @@ class UserTokenMiddleware:
                 else None
             )
 
+            # A URL header is used only together with a credential. Without
+            # one the request is rejected below, so skip its DNS check.
+            if not (auth_header_str or jira_token_str or confluence_token_str):
+                jira_url_str = confluence_url_str = None
+
+            # Reject a malformed Authorization header before any lookup.
+            if auth_header_str:
+                self._parse_auth_header(auth_header_str, scope)
+                if scope["state"].get("auth_validation_error"):
+                    return
+
             # Validate URLs to prevent SSRF
             if jira_url_str:
-                ssrf_error = validate_url_for_ssrf(jira_url_str)
+                ssrf_error = await run_url_check(jira_url_str)
                 if ssrf_error:
                     scope["state"]["auth_validation_error"] = (
                         f"Forbidden: Invalid Jira URL - {ssrf_error}"
@@ -630,7 +1062,7 @@ class UserTokenMiddleware:
                     return
 
             if confluence_url_str:
-                ssrf_error = validate_url_for_ssrf(confluence_url_str)
+                ssrf_error = await run_url_check(confluence_url_str)
                 if ssrf_error:
                     scope["state"]["auth_validation_error"] = (
                         f"Forbidden: Invalid Confluence URL - {ssrf_error}"
@@ -656,31 +1088,27 @@ class UserTokenMiddleware:
                     f"UserTokenMiddleware: Extracted service headers: {list(service_headers.keys())}"
                 )
 
-            # Log mcp-session-id for debugging
-            mcp_session_id = headers.get(b"mcp-session-id")
-            if mcp_session_id:
-                session_id_str = mcp_session_id.decode("latin-1")
-                logger.debug(
-                    f"UserTokenMiddleware: MCP-Session-ID header found: {session_id_str}"
-                )
-
             logger.debug(
                 f"UserTokenMiddleware: Processing auth for {scope.get('path')}, "
                 f"AuthHeader present: {bool(auth_header_str)}, "
                 f"CloudId present: {bool(cloud_id_str)}"
             )
 
-            # Process Cloud ID
+            # Process Cloud ID. It is interpolated into the Atlassian API path,
+            # so only accept the characters a cloud ID can contain.
             if cloud_id_str and cloud_id_str.strip():
+                if not _CLOUD_ID_PATTERN.fullmatch(cloud_id_str.strip()):
+                    scope["state"]["auth_validation_error"] = (
+                        "Unauthorized: Invalid X-Atlassian-Cloud-Id header"
+                    )
+                    return
                 scope["state"]["user_atlassian_cloud_id"] = cloud_id_str.strip()
                 logger.debug(
                     f"UserTokenMiddleware: Extracted cloudId: {cloud_id_str.strip()}"
                 )
 
-            # Process Authorization header
-            if auth_header_str:
-                self._parse_auth_header(auth_header_str, scope)
-            else:
+            # The Authorization header was parsed above.
+            if not auth_header_str:
                 logger.debug("UserTokenMiddleware: No Authorization header provided")
                 # If service headers are present without Authorization header, set PAT auth type
                 if service_headers and (
@@ -693,6 +1121,9 @@ class UserTokenMiddleware:
                         "UserTokenMiddleware: Header-based authentication detected. Setting PAT auth type."
                     )
 
+        except UrlCheckBusy:
+            logger.warning("UserTokenMiddleware: URL header check capacity is full")
+            scope["state"]["url_check_busy"] = True
         except Exception as e:
             logger.error(f"Error processing authentication headers: {e}", exc_info=True)
             scope["state"]["auth_validation_error"] = "Authentication processing error"
@@ -710,8 +1141,7 @@ class UserTokenMiddleware:
                 scope["state"]["user_atlassian_token"] = token
                 scope["state"]["user_atlassian_auth_type"] = "oauth"
                 logger.debug(
-                    "UserTokenMiddleware: Bearer token extracted (masked): "
-                    f"...{mask_sensitive(token, 8)}"
+                    f"UserTokenMiddleware: Bearer token extracted (length {len(token)})"
                 )
 
         elif auth_header.startswith("Token "):
@@ -724,8 +1154,7 @@ class UserTokenMiddleware:
                 scope["state"]["user_atlassian_token"] = token
                 scope["state"]["user_atlassian_auth_type"] = "pat"
                 logger.debug(
-                    "UserTokenMiddleware: PAT token extracted (masked): "
-                    f"...{mask_sensitive(token, 8)}"
+                    f"UserTokenMiddleware: PAT token extracted (length {len(token)})"
                 )
 
         elif auth_header.startswith("Basic "):
@@ -891,6 +1320,7 @@ def _build_auth_provider() -> HardenedOAuthProxy | None:
     allowed_client_redirect_uris = _get_allowed_redirect_uris()
     allowed_grant_types = _get_allowed_grant_types()
     require_consent = is_env_truthy("ATLASSIAN_OAUTH_REQUIRE_CONSENT", "true")
+    enable_cimd = is_env_truthy("ATLASSIAN_OAUTH_ENABLE_CIMD", "true")
     verifier = AtlassianOpaqueTokenVerifier(required_scopes=scopes)
 
     return HardenedOAuthProxy(
@@ -905,12 +1335,21 @@ def _build_auth_provider() -> HardenedOAuthProxy | None:
         valid_scopes=scopes or None,
         allowed_grant_types=allowed_grant_types,
         forced_scopes=scopes or None,
+        # Atlassian rejects the RFC 8707 resource indicator with
+        # "invalid_target: Incorrect resource parameters". The proxy still
+        # checks that a client's resource matches this server.
+        forward_resource=False,
         token_endpoint_auth_method="client_secret_post",  # noqa: S106
         extra_authorize_params=(
             {"audience": "api.atlassian.com", "prompt": "consent"} if is_cloud else None
         ),
         client_storage=build_oauth_client_storage_from_env(),
         require_authorization_consent=require_consent,
+        # Restricted-egress deployments can't fetch a client's CIMD URL (and
+        # FastMCP blocks fetching one hosted on a private address anyway), so
+        # advertising CIMD support there only breaks clients that try it
+        # before falling back to DCR. Disabling it leaves DCR unaffected.
+        enable_cimd=enable_cimd,
     )
 
 

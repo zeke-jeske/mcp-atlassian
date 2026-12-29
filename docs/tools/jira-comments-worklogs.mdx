@@ -5,52 +5,66 @@ description: "Comments, worklogs, changelogs, and user profiles"
 
 ### Add Comment
 
+`jira_add_comment` (write, disabled by `READ_ONLY_MODE=true`)
+
 Add a comment to a Jira issue.
-
-<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
-
-**Parameters:**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `issue_key` | `string` | Yes | Jira issue key (e.g., 'PROJ-123', 'ACV2-642') |
 | `body` | `string` | Yes | Comment text in Markdown format |
 | `visibility` | `string` | No | (Optional) Comment visibility as JSON string (e.g. '`{"type":"group","value":"jira-users"}`') |
-| `public` | `boolean` | No | (Optional) For JSM/Service Desk issues only. Set to true for customer-visible comment, false for internal agent-only comment. Posted via the ServiceDesk API as a raw string; Jira Cloud renders it server-side and stores ADF (markdown observed to render on Cloud, without the client-side markdown-to-ADF guarantees of the regular comment path). Cannot be combined with visibility. If the issue's project is listed in JIRA_INTERNAL_ONLY_PROJECTS, only public=false is accepted — public=true or omitting this field is rejected. Issues in such a project that are not JSM customer requests (e.g. an agent-created Task) have no portal audience and are exempt: they post through the ordinary comment path and ignore this field. |
-**Example:**
+| `public` | `boolean` | No | On a service request, set `false` for an internal note or `true` for a customer reply. Omit `visibility` in either case. Omit `public` for a regular Jira comment. |
 
 ```json
 {"issue_key": "PROJ-123", "body": "## Investigation\n\nFound the root cause in module X."}
 ```
 
 <Tip>
-Supports Markdown formatting. On Jira Cloud, mention users with `[~accountid:ACCOUNT_ID]` or `@[Display Name](accountid:ACCOUNT_ID)`. Use `visibility` parameter for restricted comments (e.g., service desk internal notes). The generated schema lists `body`, but callers may use `comment` as an equivalent input alias for the same comment text.
+Mention a Cloud user with `[~accountid:ACCOUNT_ID]`. The server also accepts `comment` as an alias for `body`.
+
+On a customer request, use `public: false` for private information. This is required in `JIRA_INTERNAL_ONLY_PROJECTS`. A failed service desk call never falls back to a regular comment.
 </Tip>
+
+<Note>
+On other issues `public: false` marks the comment internal in case the issue later becomes a request. If you also pass `visibility`, only that restriction applies. In internal-only projects, omitting `public` marks the comment internal and `public: true` is rejected.
+</Note>
 
 ---
 
 ### Edit Comment
 
-Edit an existing comment on a Jira issue.
+`jira_edit_comment` (write, disabled by `READ_ONLY_MODE=true`)
 
-<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
-
-**Parameters:**
+Edit or delete an existing comment on a Jira issue.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `issue_key` | `string` | Yes | Jira issue key (e.g., 'PROJ-123', 'ACV2-642') |
-| `comment_id` | `string` | Yes | The ID of the comment to edit |
-| `body` | `string` | Yes | Updated comment text in Markdown format |
+| `comment_id` | `string` | Yes | The ID of the comment to edit or delete |
+| `body` | `string` | No | Updated comment text in Markdown format. Required when action is 'edit'. |
 | `visibility` | `string` | No | (Optional) Comment visibility as JSON string (e.g. '`{"type":"group","value":"jira-users"}`') |
+| `action` | `string` | No | Use `edit` (default) with a body. To delete, pass `delete` and omit both `body` and `visibility`. |
+
+```json
+{"issue_key": "PROJ-123", "comment_id": "10001", "body": "Fixed in the next release."}
+```
+
+```json
+{"issue_key": "PROJ-123", "comment_id": "10001", "action": "delete"}
+```
+
+<Note>
+The second example permanently removes the comment. Check the ID on the issue before running it. A successful deletion returns `deleted_comment_id`. Projects in `JIRA_INTERNAL_ONLY_PROJECTS` block edits and deletions of public comments.
+</Note>
 
 ---
 
 ### Get Worklog
 
-Get worklog entries for a Jira issue.
+`jira_get_worklog`
 
-**Parameters:**
+Get worklog entries for a Jira issue.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -60,16 +74,14 @@ Get worklog entries for a Jira issue.
 
 ### Add Worklog
 
+`jira_add_worklog` (write, disabled by `READ_ONLY_MODE=true`)
+
 Add a worklog entry to a Jira issue.
-
-<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
-
-**Parameters:**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `issue_key` | `string` | Yes | Jira issue key (e.g., 'PROJ-123', 'ACV2-642') |
-| `time_spent` | `string` | Yes | Time spent in Jira format. Examples: '1h 30m' (1 hour and 30 minutes), '1d' (1 day), '30m' (30 minutes), '4h' (4 hours) |
+| `time_spent` | `string` | Yes | Jira duration such as `1h 30m`. Jira uses the site's workday and week settings for `1d` and `1w`. Use `3600` or `3600s` for exactly one hour. |
 | `comment` | `string` | No | (Optional) Comment for the worklog in Markdown format |
 | `started` | `string` | No | (Optional) Start time in ISO format. If not provided, the current time will be used. Example: '2023-08-01T12:00:00.000+0000' |
 | `original_estimate` | `string` | No | (Optional) New value for the original estimate |
@@ -79,48 +91,44 @@ Add a worklog entry to a Jira issue.
 
 ### Batch Get Changelogs
 
-Get changelogs for multiple Jira issues (Cloud only).
+`jira_batch_get_changelogs`
 
-**Parameters:**
+Get changelogs for multiple Jira issues (Cloud only).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `issue_ids_or_keys` | `string` | Yes | Comma-separated list of Jira issue IDs or keys (e.g. 'PROJ-123,PROJ-124') |
 | `fields` | `string` | No | (Optional) Comma-separated list of fields to filter changelogs by (e.g. 'status,assignee'). Default to None for all fields. |
-| `limit` | `integer` | No | Maximum number of changelogs to return in result for each issue. Default to -1 for all changelogs. Notice that it only limits the results in the response, the function will still fetch all the data. |
-**Example:**
+| `limit` | `integer` | No | Number of changes to return per issue after fetching the history. The default `-1` returns all changes read. |
 
 ```json
-{"issue_keys": ["PROJ-1", "PROJ-2", "PROJ-3"]}
+{"issue_ids_or_keys": "PROJ-1,PROJ-2,PROJ-3", "fields": "status"}
 ```
 
 <Tip>
-Efficient for tracking field changes across multiple issues at once. Returns change history for each issue.
+If the final entry has `truncated: true`, request fewer issues at once.
 </Tip>
-
-<Warning>
-Only available on Jira Cloud.
-</Warning>
 
 ---
 
 ### Get User Profile
 
-Retrieve profile information for a specific Jira user.
+`jira_get_user_profile`
 
-**Parameters:**
+Retrieve profile information for a Jira user.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `user_identifier` | `string` | Yes | Identifier for the user (e.g., email address 'user@example.com', username 'johndoe', account ID 'accountid:...', or key for Server/DC). |
+| `expand` | `string` | No | Optional comma-separated sections to include when user_identifier is 'me', e.g. 'groups' or 'groups,applicationRoles'. |
 
 ---
 
 ### Search Assignable Users
 
-Search Jira users assignable in a given project or issue.
+`jira_search_assignable_users`
 
-**Parameters:**
+Search Jira users assignable in a given project or issue.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -133,9 +141,9 @@ Search Jira users assignable in a given project or issue.
 
 ### Get Issue Watchers
 
-Get the list of watchers for a Jira issue.
+`jira_get_issue_watchers`
 
-**Parameters:**
+Get the list of watchers for a Jira issue.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -145,26 +153,22 @@ Get the list of watchers for a Jira issue.
 
 ### Add Issue Watcher
 
+`jira_add_watcher` (write, disabled by `READ_ONLY_MODE=true`)
+
 Add a user as a watcher to a Jira issue.
-
-<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
-
-**Parameters:**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `issue_key` | `string` | Yes | Jira issue key (e.g., 'PROJ-123') |
-| `user_identifier` | `string` | Yes | User to add as watcher. For Jira Cloud, use the account ID. For Jira Server/DC, use the username. |
+| `user_identifier` | `string` | Yes | For Jira Cloud, supply an account ID, an email or an exact display name. Prefix single-word names with 'name=' (e.g., 'name=Jean'). For Server/DC, supply a username. |
 
 ---
 
 ### Remove Issue Watcher
 
+`jira_remove_watcher` (write, disabled by `READ_ONLY_MODE=true`)
+
 Remove a user from watching a Jira issue.
-
-<Note>This is a **write** tool. Disabled when `READ_ONLY_MODE=true`.</Note>
-
-**Parameters:**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

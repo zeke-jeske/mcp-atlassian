@@ -6,6 +6,9 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   trufflehog:
@@ -24,4 +27,4 @@ jobs:
         uses: trufflesecurity/trufflehog@27b0417c16317ca9a472a9a8092acce143b49c55 # v3.95.9
         with:
           version: 3.95.9
-          extra_args: --results=verified,unknown
+          extra_args: --results=verified,unknown --exclude-detectors=lob

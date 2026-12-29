@@ -4,9 +4,13 @@ Unit tests for Jira Forms REST API (FormsApiMixin).
 Tests the new Jira Forms API at https://api.atlassian.com/jira/forms/cloud/{cloudId}.
 """
 
+import io
+from typing import Literal
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
+import requests.adapters
 from requests.exceptions import HTTPError
 
 from src.mcp_atlassian.exceptions import MCPAtlassianAuthenticationError
@@ -16,6 +20,7 @@ from src.mcp_atlassian.models.jira import ProFormaForm
 from tests.fixtures.proforma_mocks import (
     MOCK_CLOUD_ID,
     MOCK_FORM_UUID_1,
+    MOCK_NEW_API_FORM_DETAILS,
     MOCK_NEW_API_FORMS_LIST,
 )
 
@@ -48,7 +53,7 @@ class TestFormsApiMixinInitialization:
                 assert mixin._cloud_id == MOCK_CLOUD_ID
 
     def test_init_with_env_cloud_id(self, monkeypatch):
-        """Test initialization with cloud_id from environment variable."""
+        """Keep the original Forms setting ahead of the scoped token ID."""
         monkeypatch.setenv("ATLASSIAN_OAUTH_CLOUD_ID", MOCK_CLOUD_ID)
 
         config = JiraConfig(
@@ -56,11 +61,34 @@ class TestFormsApiMixinInitialization:
             username="test@example.com",
             api_token="test-token",
             auth_type="basic",
+            cloud_id="scoped-id",
         )
 
         with patch("atlassian.Jira"):
             mixin = FormsApiMixin(config)
             assert mixin._cloud_id == MOCK_CLOUD_ID
+
+    @pytest.mark.parametrize("variable", ["JIRA_CLOUD_ID", "ATLASSIAN_CLOUD_ID"])
+    def test_forms_use_scoped_token_cloud_id(self, variable: str) -> None:
+        env = {
+            "JIRA_USERNAME": "test@example.com",
+            "JIRA_API_TOKEN": "dummy",
+            variable: MOCK_CLOUD_ID,
+        }
+        with patch.dict("os.environ", env, clear=True):
+            config = JiraConfig.from_env()
+        with (
+            patch.dict("os.environ", clear=True),
+            patch("atlassian.Jira"),
+            patch.object(FormsApiMixin, "_forms_session") as session,
+        ):
+            mixin = FormsApiMixin(config)
+            request = session.return_value.request
+            request.return_value.json.return_value = []
+            assert mixin.get_issue_forms("TEST-1") == []
+            assert request.call_args.kwargs["url"] == (
+                f"https://api.atlassian.com/jira/forms/cloud/{MOCK_CLOUD_ID}/issue/TEST-1/form"
+            )
 
     def test_init_oauth_cloud_id_takes_precedence(self, monkeypatch):
         """Test that OAuth cloud_id takes precedence over environment variable."""
@@ -123,6 +151,25 @@ class TestFormsApiMixinConfigurationErrors:
             mixin._cloud_id = None
             return mixin
 
+    def test_dc_forms_rejected_with_cloud_id(
+        self, mixin_no_cloud_id: FormsApiMixin
+    ) -> None:
+        mixin_no_cloud_id.config.url = "https://jira.example.com"
+        mixin_no_cloud_id._cloud_id = MOCK_CLOUD_ID
+        with patch.object(mixin_no_cloud_id, "_forms_session") as session:
+            session.return_value.request.return_value.json.return_value = []
+            with pytest.raises(ValueError, match="Cloud"):
+                mixin_no_cloud_id.get_issue_forms("TEST-1")
+            with pytest.raises(ValueError, match="Cloud"):
+                mixin_no_cloud_id.get_form_details("TEST-1", MOCK_FORM_UUID_1)
+            with pytest.raises(ValueError, match="Cloud"):
+                mixin_no_cloud_id.update_form_answers(
+                    "TEST-1",
+                    MOCK_FORM_UUID_1,
+                    [{"questionId": "q1", "type": "TEXT", "value": "test"}],
+                )
+            session.assert_not_called()
+
     def test_make_forms_api_request_fails_without_cloud_id(self, mixin_no_cloud_id):
         """Test that _make_forms_api_request raises ValueError when cloud_id is missing."""
         with pytest.raises(ValueError) as exc_info:
@@ -130,6 +177,8 @@ class TestFormsApiMixinConfigurationErrors:
 
         assert "Forms API requires a cloud_id" in str(exc_info.value)
         assert "ATLASSIAN_OAUTH_CLOUD_ID" in str(exc_info.value)
+        assert "JIRA_CLOUD_ID" in str(exc_info.value)
+        assert "ATLASSIAN_CLOUD_ID" in str(exc_info.value)
 
     def test_get_issue_forms_fails_fast_without_cloud_id(self, mixin_no_cloud_id):
         """Test that get_issue_forms fails fast when cloud_id is missing."""
@@ -144,6 +193,12 @@ class TestFormsApiMixinConfigurationErrors:
             mixin_no_cloud_id.get_form_details("TEST-1", MOCK_FORM_UUID_1)
 
         assert "Forms API requires a cloud_id" in str(exc_info.value)
+
+    def test_missing_cloud_id_is_not_an_empty_attachment_list(
+        self, mixin_no_cloud_id: FormsApiMixin
+    ) -> None:
+        with pytest.raises(ValueError, match="Forms API requires a cloud_id"):
+            mixin_no_cloud_id.get_form_attachments("TEAM-1", MOCK_FORM_UUID_1)
 
     def test_update_form_answers_fails_fast_without_cloud_id(self, mixin_no_cloud_id):
         """Test that update_form_answers fails fast when cloud_id is missing."""
@@ -225,6 +280,23 @@ class TestFormsApiResponseFormat:
             assert isinstance(forms, list)
             assert len(forms) == 0
 
+    def test_get_form_details_reads_answers_without_writing(
+        self, mixin_with_cloud_id: FormsApiMixin
+    ) -> None:
+        """The read-only details endpoint exposes labeled answers in fields."""
+        with patch.object(mixin_with_cloud_id, "_make_forms_api_request") as request:
+            request.return_value = {
+                **MOCK_NEW_API_FORM_DETAILS,
+                "state": {"answers": {"q1": {"text": "Updated"}}},
+            }
+            form = mixin_with_cloud_id.get_form_details("TEST-1", MOCK_FORM_UUID_1)
+        request.assert_called_once_with("GET", f"/issue/TEST-1/form/{MOCK_FORM_UUID_1}")
+        assert form is not None
+        field = form.to_simplified_dict()["fields"][0]
+        assert field["id"] == "q1"
+        assert field["name"] == "Description"
+        assert field["value"] == "Updated"
+
     def test_get_form_details_handles_404_not_found(self, mixin_with_cloud_id):
         """Test that get_form_details returns None for 404 errors."""
         with patch.object(
@@ -291,7 +363,9 @@ class TestFormsApiAuthenticationMethods:
             mixin = FormsApiMixin(config)
             mixin._cloud_id = MOCK_CLOUD_ID
 
-            with patch("src.mcp_atlassian.jira.forms_api.requests.request") as mock_req:
+            with patch(
+                "src.mcp_atlassian.jira.forms_api.requests.Session.request"
+            ) as mock_req:
                 mock_response = Mock()
                 mock_response.content = b'{"success": true}'
                 mock_response.json.return_value = {"success": True}
@@ -323,7 +397,9 @@ class TestFormsApiAuthenticationMethods:
             mixin.jira.username = "test@example.com"
             mixin.jira.password = "test-api-token"
 
-            with patch("src.mcp_atlassian.jira.forms_api.requests.request") as mock_req:
+            with patch(
+                "src.mcp_atlassian.jira.forms_api.requests.Session.request"
+            ) as mock_req:
                 mock_response = Mock()
                 mock_response.content = b'{"success": true}'
                 mock_response.json.return_value = {"success": True}
@@ -335,6 +411,63 @@ class TestFormsApiAuthenticationMethods:
                 # Verify HTTPBasicAuth was used
                 call_args = mock_req.call_args
                 assert call_args[1]["auth"] is not None
+
+
+@pytest.mark.security_regression
+class TestFormsApiSsrfHardening:
+    """PAT/Basic Forms calls must use the hardened session, not bare requests."""
+
+    @pytest.mark.parametrize("auth_type", ["pat", "basic"])
+    def test_session_has_pinning_and_redirect_hook(self, auth_type):
+        from src.mcp_atlassian.utils.ssrf_adapter import SsrfPinningAdapter
+
+        config = JiraConfig(
+            url="https://test.atlassian.net",
+            auth_type=auth_type,
+            personal_token="pat" if auth_type == "pat" else None,
+            username="u@example.com" if auth_type == "basic" else None,
+            api_token="t" if auth_type == "basic" else None,
+        )
+        with patch("atlassian.Jira"):
+            mixin = FormsApiMixin(config)
+        mixin._cloud_id = MOCK_CLOUD_ID
+        mixin.jira = Mock(username="u@example.com", password="t")
+
+        with patch("requests.Session.request", autospec=True) as mock_req:
+            mock_req.return_value = Mock(content=b"", status_code=204)
+            mixin._make_forms_api_request("GET", "/issue/TEST-1/form")
+
+        session = mixin._forms_session()
+        assert mock_req.call_args.args[0] is session
+        assert isinstance(
+            session.get_adapter("https://api.atlassian.com/"), SsrfPinningAdapter
+        )
+        assert session.hooks["response"]
+
+    def test_redirect_to_metadata_is_blocked(self):
+        config = JiraConfig(
+            url="https://test.atlassian.net",
+            auth_type="pat",
+            personal_token="pat",
+        )
+        with patch("atlassian.Jira"):
+            mixin = FormsApiMixin(config)
+        mixin._cloud_id = MOCK_CLOUD_ID
+
+        redirect = requests.Response()
+        redirect.status_code = 302
+        redirect.raw = io.BytesIO(b"")
+        redirect.headers["Location"] = "http://169.254.169.254/latest/meta-data/"
+        redirect.url = f"https://api.atlassian.com/jira/forms/cloud/{MOCK_CLOUD_ID}/x"
+        redirect.request = requests.Request("PUT", redirect.url).prepare()
+
+        with patch.object(
+            requests.adapters.HTTPAdapter, "send", return_value=redirect
+        ) as send:
+            with pytest.raises(ValueError, match="Redirect blocked"):
+                mixin._make_forms_api_request("PUT", "/x", {"a": 1})
+
+        assert send.call_count == 1
 
 
 class TestFormsApiErrorHandling:
@@ -510,7 +643,9 @@ class TestFormsApiHttpErrorHandling:
         self, mixin_with_cloud_id
     ):
         """Test that 403 errors are converted to MCPAtlassianAuthenticationError."""
-        with patch("src.mcp_atlassian.jira.forms_api.requests.request") as mock_req:
+        with patch(
+            "src.mcp_atlassian.jira.forms_api.requests.Session.request"
+        ) as mock_req:
             mock_response = Mock()
             mock_response.status_code = 403
             mock_response.text = "Forbidden"
@@ -524,7 +659,9 @@ class TestFormsApiHttpErrorHandling:
 
     def test_make_forms_api_request_handles_404_not_found(self, mixin_with_cloud_id):
         """Test that 404 errors are converted to ValueError."""
-        with patch("src.mcp_atlassian.jira.forms_api.requests.request") as mock_req:
+        with patch(
+            "src.mcp_atlassian.jira.forms_api.requests.Session.request"
+        ) as mock_req:
             mock_response = Mock()
             mock_response.status_code = 404
             mock_response.text = "Not Found"
@@ -538,9 +675,25 @@ class TestFormsApiHttpErrorHandling:
 
             assert "not found" in str(exc_info.value).lower()
 
+    @pytest.mark.parametrize("auth_type", ["basic", "oauth"])
+    def test_invalid_json_is_not_an_empty_attachment_list(
+        self, mixin_with_cloud_id: FormsApiMixin, auth_type: Literal["basic", "oauth"]
+    ) -> None:
+        mixin = mixin_with_cloud_id
+        mixin.config.auth_type = auth_type
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b"<html>"
+        session = mixin.jira.session if auth_type == "oauth" else requests.Session
+        with patch.object(session, "request", return_value=response):
+            with pytest.raises(requests.exceptions.JSONDecodeError):
+                mixin.get_form_attachments("TEAM-1", MOCK_FORM_UUID_1)
+
     def test_make_forms_api_request_handles_empty_response(self, mixin_with_cloud_id):
         """Test that empty responses (like DELETE) are handled correctly."""
-        with patch("src.mcp_atlassian.jira.forms_api.requests.request") as mock_req:
+        with patch(
+            "src.mcp_atlassian.jira.forms_api.requests.Session.request"
+        ) as mock_req:
             mock_response = Mock()
             mock_response.content = b""
             mock_req.return_value = mock_response
@@ -619,3 +772,95 @@ class TestFormsApiDateTimeLimitation:
         assert "Workaround" in docstring
         assert "jira.update_issue" in docstring or "custom field" in docstring.lower()
         assert "customfield" in docstring
+
+
+class TestFormsApiPathSegments:
+    """Identifiers from tool input never change the request path's shape."""
+
+    @pytest.fixture
+    def mixin(self):
+        config = JiraConfig(
+            url="https://test.atlassian.net",
+            username="test@example.com",
+            api_token="test-token",
+            auth_type="basic",
+        )
+        with patch("atlassian.Jira"):
+            mixin = FormsApiMixin(config)
+            mixin._cloud_id = MOCK_CLOUD_ID
+            mixin.jira = Mock()
+            return mixin
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda m, f: m.get_form_details("ALLOW-1", f),
+            lambda m, f: m.update_form_answers("ALLOW-1", f, []),
+            lambda m, f: m.delete_form("ALLOW-1", f),
+            lambda m, f: m.get_form_attachments("ALLOW-1", f),
+        ],
+        ids=["details", "update", "delete", "attachments"],
+    )
+    @pytest.mark.parametrize(
+        "form_id",
+        ["../../DENY-1/form/abc", "form-1", f"{MOCK_FORM_UUID_1}/../x", ""],
+    )
+    def test_non_uuid_form_id_is_rejected_before_request(self, mixin, call, form_id):
+        with patch.object(mixin, "_make_forms_api_request") as mock_request:
+            with pytest.raises(ValueError, match="form_id"):
+                call(mixin, form_id)
+        mock_request.assert_not_called()
+
+    def test_uuid_form_id_is_used_as_one_segment(self, mixin):
+        with patch.object(
+            mixin, "_make_forms_api_request", return_value={}
+        ) as mock_request:
+            mixin.delete_form("ALLOW-1", MOCK_FORM_UUID_1.upper())
+        mock_request.assert_called_once_with(
+            "DELETE", f"/issue/ALLOW-1/form/{MOCK_FORM_UUID_1}"
+        )
+
+    def test_issue_key_is_percent_encoded(self, mixin):
+        with patch.object(
+            mixin, "_make_forms_api_request", return_value=[]
+        ) as mock_request:
+            mixin.get_issue_forms("ALLOW-1/../../DENY-1")
+        mock_request.assert_called_once_with(
+            "GET", "/issue/ALLOW-1%2F..%2F..%2FDENY-1/form"
+        )
+
+
+def test_form_detail_keeps_answers_without_losing_composite_values() -> None:
+    """Match questions by ID even if the form design has since changed."""
+    stamp = {"date": "2024-01-08", "time": "12:00"}
+    rich_text = {"type": "doc", "version": 1, "content": []}
+    form = ProFormaForm.from_api_response(
+        {
+            "id": "lunch",
+            "design": {"questions": {"9": {"label": "Guests", "type": "number"}}},
+            "state": {
+                "status": "s",
+                "answers": {
+                    "8": stamp,
+                    "9": {"number": 0},
+                    "10": {"choices": ["3"]},
+                    "11": {"text": "Rice"},
+                    "12": {},
+                    "13": {"adf": rich_text},
+                    "14": {"other": 1},
+                },
+            },
+        }
+    )
+    fields = {f["id"]: f for f in form.to_simplified_dict()["fields"]}
+    assert form.is_submitted()
+    assert fields["9"]["name"] == "Guests"
+    assert fields["9"]["value"] == 0
+    assert fields["8"]["name"] == "8"
+    assert fields["8"]["value"] == stamp
+    assert fields["10"]["value"] == ["3"]
+    assert fields["11"]["value"] == "Rice"
+    assert fields["12"]["value"] == {}
+    assert fields["13"]["value"] == rich_text
+    assert fields["14"]["value"] == {"other": 1}
+    assert ProFormaForm.from_api_response({"id": "lunch"}).fields == []

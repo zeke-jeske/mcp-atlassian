@@ -6,6 +6,13 @@ across all test modules. It integrates with the new test utilities framework
 to provide efficient, reusable test fixtures.
 """
 
+from collections.abc import Iterator
+from functools import partialmethod
+from pathlib import Path
+from socket import getfqdn
+from socketserver import TCPServer
+from tempfile import mkdtemp
+
 import pytest
 
 from tests.utils.factories import (
@@ -328,6 +335,64 @@ def parametrized_auth_env(request):
 # ============================================================================
 # Session Validation and Health Checks
 # ============================================================================
+
+
+@pytest.fixture(scope="session")
+def _isolation_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Keep per-test directories out of pytest's numbered directory scans."""
+    return tmp_path_factory.mktemp("isolated")
+
+
+@pytest.fixture
+def loopback_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Avoid reverse DNS at bind and long shutdown polls on test servers."""
+    monkeypatch.setattr(
+        "socket.getfqdn",
+        lambda name="": "localhost" if name == "127.0.0.1" else getfqdn(name),
+    )
+    monkeypatch.setattr(
+        TCPServer,
+        "serve_forever",
+        partialmethod(TCPServer.serve_forever, poll_interval=0.01),
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_files_dir(
+    _isolation_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """Keep the remote-transport file root out of the real home directory.
+
+    CLI tests that start an HTTP transport would otherwise create
+    ``~/.mcp-atlassian/files`` and leave the module-level transport flag set
+    for later tests.
+    """
+    from mcp_atlassian.utils import io as io_mod
+
+    files_dir = Path(mkdtemp(prefix="mcp-files-", dir=_isolation_root))
+    monkeypatch.setattr(io_mod, "default_files_dir", lambda: files_dir)
+    yield
+    io_mod.set_remote_transport(False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_oauth_token_store(
+    _isolation_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep OAuth token storage (file fallback and keyring) out of the real home.
+
+    ``OAuthConfig.refresh_access_token`` re-reads the shared token store, so
+    tokens left behind by other tests (or the developer's machine) would make
+    results depend on test order.
+    """
+    from mcp_atlassian.utils import oauth as oauth_mod
+
+    home = mkdtemp(prefix="home-", dir=_isolation_root)
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.setattr(oauth_mod.keyring, "get_password", lambda *a, **k: None)
+    monkeypatch.setattr(oauth_mod.keyring, "set_password", lambda *a, **k: None)
+    monkeypatch.setattr(oauth_mod.keyring, "delete_password", lambda *a, **k: None)
 
 
 @pytest.fixture(scope="session", autouse=True)

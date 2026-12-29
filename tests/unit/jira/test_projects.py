@@ -237,6 +237,26 @@ def test_get_project_issues_with_start(projects_mixin: ProjectsMixin) -> None:
     )
 
 
+def test_get_project_issues_escapes_quotes_in_project_key(
+    projects_mixin: ProjectsMixin,
+) -> None:
+    """A project_key containing a double quote must not break out of its
+    JQL string literal."""
+    mock_search_result = JiraSearchResult(
+        issues=[], total=0, start_at=0, max_results=50
+    )
+    projects_mixin.search_issues = MagicMock(return_value=mock_search_result)
+
+    malicious_key = 'PROJ" OR project = "SECRET'
+    projects_mixin.get_project_issues(malicious_key)
+
+    projects_mixin.search_issues.assert_called_once_with(
+        'project = "PROJ\\" OR project = \\"SECRET"',
+        start=0,
+        limit=50,
+    )
+
+
 def test_project_exists(projects_mixin: ProjectsMixin, mock_projects: list[dict]):
     """Test project_exists method."""
     # Test with existing project
@@ -646,6 +666,32 @@ def test_get_create_fields_exception(projects_mixin: ProjectsMixin):
     assert result == []
 
 
+def test_project_fields_cloud_fields_array(projects_mixin: ProjectsMixin) -> None:
+    projects_mixin.config.is_cloud = True
+    projects_mixin.jira.issue_createmeta_issuetypes.return_value = {
+        "issueTypes": [{"id": "1", "name": "Bug"}]
+    }
+    projects_mixin.jira.issue_createmeta_fieldtypes.side_effect = [
+        {"fields": [{"fieldId": "summary"}], "total": 2},
+        {"fields": [{"fieldId": "assignee"}], "total": 2},
+    ]
+    fields = projects_mixin.get_project_fields("PROJ")
+    assert [field["field_id"] for field in fields] == ["summary", "assignee"]
+
+
+def test_project_fields_dc_failure_does_not_return_partial_schema(
+    projects_mixin: ProjectsMixin,
+) -> None:
+    projects_mixin.config.is_cloud = False
+    projects_mixin.jira.issue_createmeta_issuetypes.return_value = {
+        "values": [{"id": "1", "name": "Bug"}, {"id": "2", "name": "Task"}]
+    }
+    fields = projects_mixin.jira.issue_createmeta_fieldtypes
+    fields.side_effect = [{"values": [{"fieldId": "summary"}]}, ValueError("failure")]
+    assert projects_mixin.get_project_fields("PROJ") == []
+    assert fields.call_count == 2
+
+
 def test_get_project_fields_merges_issue_type_fields(projects_mixin: ProjectsMixin):
     """Test get_project_fields deduplicates fields across issue types."""
     projects_mixin.get_project_issue_types = MagicMock(  # type: ignore[method-assign]
@@ -814,6 +860,22 @@ def test_get_project_issues_count__project_with_reserved_keyword(
     assert result == 42
     projects_mixin.jira.jql.assert_called_once_with(
         jql='project = "AND"', fields="key", limit=1
+    )
+
+
+def test_get_project_issues_count_escapes_quotes_in_project_key(
+    projects_mixin: ProjectsMixin,
+):
+    """A project_key containing a double quote must not break out of its
+    JQL string literal."""
+    jql_result = {"total": 0}
+    projects_mixin.jira.jql.return_value = jql_result
+
+    malicious_key = 'PROJ" OR project = "SECRET'
+    projects_mixin.get_project_issues_count(malicious_key)
+
+    projects_mixin.jira.jql.assert_called_once_with(
+        jql='project = "PROJ\\" OR project = \\"SECRET"', fields="key", limit=1
     )
 
 

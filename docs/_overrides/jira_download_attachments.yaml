@@ -1,4 +1,6 @@
 example: |
-  {"issue_key": "PROJ-123"}
+  {"issue_key": "PROJ-123", "decode_text": true}
+parameters:
+  decode_text: "Return supported UTF-8 or ASCII files as text. Images remain embedded resources and other files use Base64 in JSON."
 tips: |
-  Downloads all attachments from the issue. Files larger than 50MB are skipped. Returns base64-encoded content.
+  Downloads share a 50 MiB budget per call. To upload or delete attachments, use [`jira_update_issue`](/docs/tools/jira-issues#update-issue).

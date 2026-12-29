@@ -12,6 +12,7 @@ Features:
 
 import logging
 import os
+import uuid
 from typing import Any
 
 import requests
@@ -19,17 +20,45 @@ from requests.auth import HTTPBasicAuth
 from requests.exceptions import HTTPError
 
 from ..models.jira import ProFormaForm
+from ..utils.ssrf_adapter import bind_credentials_to_host, mount_ssrf_pinning
+from ..utils.urls import make_ssrf_redirect_hook, path_segment
 from .client import JiraClient
 from .forms_common import handle_forms_http_error
 
 logger = logging.getLogger("mcp-jira")
+
+FORMS_API_BASE_URL = "https://api.atlassian.com/jira/forms/cloud"
+
+
+def _form_segment(form_id: str) -> str:
+    """Validate a form ID as a UUID and return its canonical form.
+
+    Forms API form IDs are UUIDs. Anything else is rejected so that a
+    caller-supplied value can never add path segments to the request.
+
+    Raises:
+        ValueError: If ``form_id`` is not a UUID.
+    """
+    try:
+        return str(uuid.UUID(str(form_id).strip()))
+    except (ValueError, AttributeError, TypeError) as e:
+        msg = f"Invalid form_id {form_id!r}: expected a form UUID."
+        raise ValueError(msg) from e
+
+
+def _form_path(issue_key: str, form_id: str | None = None) -> str:
+    """Build ``/issue/{issueKey}/form[/{formId}]`` from encoded segments."""
+    path = f"/issue/{path_segment(issue_key)}/form"
+    if form_id is not None:
+        path = f"{path}/{_form_segment(form_id)}"
+    return path
 
 
 class FormsApiMixin(JiraClient):
     """Mixin for Jira Forms REST API operations.
 
     This uses the Forms API at https://api.atlassian.com/jira/forms/cloud/{cloudId}.
-    The cloud_id is obtained from OAuth config or must be provided via environment variable.
+    The Cloud ID comes from OAuth settings or the Jira configuration.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -40,12 +69,34 @@ class FormsApiMixin(JiraClient):
         """
         super().__init__(*args, **kwargs)
 
-        # Get cloud_id from OAuth config if available, otherwise from environment variable
-        if self.config.oauth_config and self.config.oauth_config.cloud_id:
-            self._cloud_id: str | None = self.config.oauth_config.cloud_id
-        else:
-            # For non-OAuth auth types, check environment variable
-            self._cloud_id = os.getenv("ATLASSIAN_OAUTH_CLOUD_ID")
+        # Existing Forms installations may set a separate OAuth Cloud ID.
+        oauth = self.config.oauth_config
+        self._cloud_id = (
+            (oauth.cloud_id if oauth else None)
+            or os.getenv("ATLASSIAN_OAUTH_CLOUD_ID", "").strip()
+            or self.config.cloud_id
+        )
+        self._forms_http_session: requests.Session | None = None
+
+    def _forms_session(self) -> requests.Session:
+        """Return the session used for PAT and Basic Forms API calls.
+
+        The Forms API lives on ``api.atlassian.com``, not on the Jira host the
+        client session is bound to, so it gets its own session instead of a
+        bare ``requests.request``. That session carries the same SSRF redirect
+        hook and DNS-pinning adapter as every other outbound session; only the
+        fixed Forms API host is registered as proxy-trusted.
+
+        Returns:
+            The cached hardened session.
+        """
+        if self._forms_http_session is None:
+            session = requests.Session()
+            session.hooks["response"].append(make_ssrf_redirect_hook())
+            mount_ssrf_pinning(session, FORMS_API_BASE_URL)
+            bind_credentials_to_host(session, FORMS_API_BASE_URL)
+            self._forms_http_session = session
+        return self._forms_http_session
 
     def _make_forms_api_request(
         self,
@@ -71,17 +122,20 @@ class FormsApiMixin(JiraClient):
             ValueError: For 404 not found errors
             Exception: For other HTTP errors
         """
+        if not self.config.is_cloud:
+            raise ValueError("Forms API requires Jira Cloud")
+
         # Validate cloud_id is available
         if not self._cloud_id:
             error_msg = (
                 "Forms API requires a cloud_id. "
-                "For OAuth, this is automatically retrieved. "
-                "For other auth types, provide it via ATLASSIAN_OAUTH_CLOUD_ID environment variable "
-                "or X-Atlassian-Cloud-Id header."
+                "Set JIRA_CLOUD_ID or ATLASSIAN_CLOUD_ID for API tokens. "
+                "For OAuth, use ATLASSIAN_OAUTH_CLOUD_ID or the "
+                "X-Atlassian-Cloud-Id header."
             )
             raise ValueError(error_msg)
 
-        url = f"https://api.atlassian.com/jira/forms/cloud/{self._cloud_id}{endpoint}"
+        url = f"{FORMS_API_BASE_URL}/{self._cloud_id}{endpoint}"
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
 
         # Determine authentication method based on config
@@ -136,7 +190,7 @@ class FormsApiMixin(JiraClient):
         # For PAT and basic auth, make the request with requests library
         if self.config.auth_type in ["pat", "basic"]:
             try:
-                response = requests.request(
+                response = self._forms_session().request(
                     method=method,
                     url=url,
                     auth=auth,
@@ -179,7 +233,7 @@ class FormsApiMixin(JiraClient):
             Exception: If there is an error getting forms
         """
         try:
-            response = self._make_forms_api_request("GET", f"/issue/{issue_key}/form")
+            response = self._make_forms_api_request("GET", _form_path(issue_key))
 
             # API returns a plain array of forms
             forms_data = (
@@ -224,10 +278,9 @@ class FormsApiMixin(JiraClient):
         Raises:
             Exception: If there is an error getting form details
         """
+        path = _form_path(issue_key, form_id)
         try:
-            response = self._make_forms_api_request(
-                "GET", f"/issue/{issue_key}/form/{form_id}"
-            )
+            response = self._make_forms_api_request("GET", path)
 
             # API returns ADF (Atlassian Document Format) structure
             form = ProFormaForm.from_api_response(response, issue_key=issue_key)
@@ -278,6 +331,7 @@ class FormsApiMixin(JiraClient):
         Raises:
             Exception: If there is an error updating the form
         """
+        path = _form_path(issue_key, form_id)
         try:
             # Transform answers from list format to the API's expected object format
             # API expects: {"answers": {"questionId": {"type": value}, ...}}
@@ -316,9 +370,7 @@ class FormsApiMixin(JiraClient):
 
             request_body = {"answers": answers_dict}
 
-            response = self._make_forms_api_request(
-                "PUT", f"/issue/{issue_key}/form/{form_id}", data=request_body
-            )
+            response = self._make_forms_api_request("PUT", path, data=request_body)
 
             logger.info(f"Successfully updated form {form_id} for issue {issue_key}")
             return response
@@ -344,7 +396,7 @@ class FormsApiMixin(JiraClient):
             request_body = {"formTemplateId": template_id}
 
             response = self._make_forms_api_request(
-                "POST", f"/issue/{issue_key}/form", data=request_body
+                "POST", _form_path(issue_key), data=request_body
             )
 
             logger.info(f"Successfully added form template to issue {issue_key}")
@@ -364,8 +416,9 @@ class FormsApiMixin(JiraClient):
         Raises:
             Exception: If there is an error deleting the form
         """
+        path = _form_path(issue_key, form_id)
         try:
-            self._make_forms_api_request("DELETE", f"/issue/{issue_key}/form/{form_id}")
+            self._make_forms_api_request("DELETE", path)
 
             logger.info(f"Successfully deleted form {form_id} from issue {issue_key}")
 
@@ -388,10 +441,9 @@ class FormsApiMixin(JiraClient):
         Raises:
             Exception: If there is an error getting attachments
         """
+        path = f"{_form_path(issue_key, form_id)}/attachment"
         try:
-            response = self._make_forms_api_request(
-                "GET", f"/issue/{issue_key}/form/{form_id}/attachment"
-            )
+            response = self._make_forms_api_request("GET", path)
 
             # API should return attachments wrapped in an 'attachments' key
             attachments = response.get("attachments", [])
@@ -400,7 +452,12 @@ class FormsApiMixin(JiraClient):
 
             return attachments
 
+        except requests.exceptions.JSONDecodeError:
+            # JSONDecodeError is also a ValueError, but the form was found.
+            raise
         except ValueError:
+            if not self._cloud_id or not self.config.is_cloud:
+                raise
             # 404 - no attachments
             return []
         except Exception as e:

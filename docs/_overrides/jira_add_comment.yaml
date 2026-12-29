@@ -1,4 +1,10 @@
 example: |
   {"issue_key": "PROJ-123", "body": "## Investigation\n\nFound the root cause in module X."}
+parameters:
+  public: "On a service request, set `false` for an internal note or `true` for a customer reply. Omit `visibility` in either case. Omit `public` for a regular Jira comment."
 tips: |
-  Supports Markdown formatting. On Jira Cloud, mention users with `[~accountid:ACCOUNT_ID]` or `@[Display Name](accountid:ACCOUNT_ID)`. Use `visibility` parameter for restricted comments (e.g., service desk internal notes). The generated schema lists `body`, but callers may use `comment` as an equivalent input alias for the same comment text.
+  Mention a Cloud user with `[~accountid:ACCOUNT_ID]`. The server also accepts `comment` as an alias for `body`.
+
+  On a customer request, use `public: false` for private information. This is required in `JIRA_INTERNAL_ONLY_PROJECTS`. A failed service desk call never falls back to a regular comment.
+notes: |
+  On other issues `public: false` marks the comment internal in case the issue later becomes a request. If you also pass `visibility`, only that restriction applies. In internal-only projects, omitting `public` marks the comment internal and `public: true` is rejected.

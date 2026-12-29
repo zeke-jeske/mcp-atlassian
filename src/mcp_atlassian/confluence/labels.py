@@ -1,8 +1,10 @@
 """Module for Confluence label operations."""
 
 import logging
+from typing import Any
 
 from ..models.confluence import ConfluenceLabel
+from ..utils.urls import path_segment
 from .client import ConfluenceClient
 
 logger = logging.getLogger("mcp-atlassian")
@@ -25,21 +27,32 @@ class LabelsMixin(ConfluenceClient):
             Exception: If there is an error getting the label
         """
         try:
-            # Get labels with expanded content
-            labels_response = self.confluence.get_page_labels(page_id=page_id)
-
-            # Process each label
-            label_models = []
-            for label_data in labels_response.get("results"):
-                # Create the model with the processed content
-                label_model = ConfluenceLabel.from_api_response(
-                    label_data,
-                    base_url=self.config.url,
+            v2_adapter = self._v2_adapter
+            labels_response: Any
+            if v2_adapter:
+                labels_response = v2_adapter.get_page_labels(page_id)
+            else:
+                labels_response = self.confluence.get_page_labels(
+                    page_id=path_segment(page_id)
                 )
 
-                label_models.append(label_model)
+            labels = list(labels_response["results"])
+            seen = set()
+            while not v2_adapter and (
+                link := (labels_response.get("_links") or {}).get("next")
+            ):
+                if link in seen or not labels_response["results"]:
+                    raise ValueError("Label pagination did not advance")
+                seen.add(link)
+                labels_response = self.confluence.get_page_labels(
+                    page_id=path_segment(page_id), start=len(labels)
+                )
+                labels.extend(labels_response["results"])
 
-            return label_models
+            return [
+                ConfluenceLabel.from_api_response(label, base_url=self.config.url)
+                for label in labels
+            ]
 
         except Exception as e:
             logger.error(f"Failed fetching labels from page {page_id}: {str(e)}")
@@ -65,7 +78,7 @@ class LabelsMixin(ConfluenceClient):
             logger.debug(f"Adding label with name '{name}' to page {page_id}")
 
             update_kwargs = {
-                "page_id": page_id,
+                "page_id": path_segment(page_id),
                 "label": name,
             }
             response = self.confluence.set_page_label(**update_kwargs)

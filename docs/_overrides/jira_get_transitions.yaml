@@ -1,0 +1,2 @@
+notes: |
+  Set `expand_fields` to `true` for `required_fields`. This only covers the transition screen. Workflow validators can still reject a transition.

@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover - exercised without the wpad extra
 
 from .env import is_env_truthy
 from .logging import log_config_param
+from .ssrf_adapter import _refuse_dot_segments
 
 DEFAULT_PROXY_WPAD_URL = "http://wpad/wpad.dat"
 PAC_ALLOWED_CONTENT_TYPES = (
@@ -143,7 +144,9 @@ def get_explicit_proxy_map(config: ProxyConfigProtocol) -> dict[str, str]:
     if config.https_proxy:
         proxies["https"] = config.https_proxy
     if config.socks_proxy:
-        proxies["socks"] = config.socks_proxy
+        # requests selects a proxy by URL scheme, then falls back to "all".
+        # A "socks" key is never read, so SOCKS has to live under "all".
+        proxies["all"] = config.socks_proxy
     return proxies
 
 
@@ -164,11 +167,16 @@ def apply_proxy_configuration(
 
     if explicit_proxies:
         session.proxies.update(explicit_proxies)
+        proxy_log_names = {
+            "http": "HTTP_PROXY",
+            "https": "HTTPS_PROXY",
+            "all": "SOCKS_PROXY",
+        }
         for scheme, proxy_url in explicit_proxies.items():
             log_config_param(
                 logger,
                 service_name,
-                f"{scheme.upper()}_PROXY",
+                proxy_log_names.get(scheme, f"{scheme.upper()}_PROXY"),
                 proxy_url,
                 sensitive=True,
             )
@@ -231,6 +239,9 @@ def _copy_session_state(source: Session, target: Session) -> None:
 
     for prefix, adapter in source.adapters.items():
         target.mount(prefix, adapter)
+    # The dot-segment refusal is a per-instance override of prepare_request.
+    if getattr(source.prepare_request, "refuses_dot_segments", False):
+        _refuse_dot_segments(target)
 
 
 def _validate_pac_for_target_url(*, pac: Any, target_url: str) -> None:

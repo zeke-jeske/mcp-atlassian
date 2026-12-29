@@ -4,9 +4,10 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, ClassVar, Literal
 
 from ..utils.env import (
+    get_cloud_id_from_env,
     get_custom_headers,
     get_header_names,
     is_env_ssl_verify,
@@ -19,6 +20,7 @@ from ..utils.oauth import (
 )
 from ..utils.proxy import get_proxy_settings_from_env
 from ..utils.urls import is_atlassian_cloud_url
+from .constants import markup_translation_disabled
 
 logger = logging.getLogger("mcp-atlassian.jira.config")
 
@@ -192,6 +194,44 @@ class JiraConfig:
     # internal-only (non-customer-visible) comments. See
     # JIRA_INTERNAL_ONLY_PROJECTS. Empty by default (guard disabled).
 
+    # Cloud ID that sends a scoped API token through the api.atlassian.com
+    # gateway. Keyword-only so positional calls keep their meaning.
+    cloud_id: str | None = field(default=None, kw_only=True)
+
+    # Operator policy: settings that bound what any request may do, whoever's
+    # credentials it carries. Per-request configs copy them from the server
+    # config (or from the environment when there is none).
+    OPERATOR_POLICY_FIELDS: ClassVar[tuple[str, ...]] = (
+        "projects_filter",
+        "internal_only_projects",
+        "disable_jira_markup_translation",
+        "timeout",
+        "sla_config",
+    )
+
+    @classmethod
+    def operator_policy_from_env(cls) -> dict[str, Any]:
+        """Read the OPERATOR_POLICY_FIELDS values from the environment.
+
+        Returns:
+            Keyword arguments for the constructor, one per policy field.
+        """
+        timeout = 75  # Default timeout
+        if os.getenv("JIRA_TIMEOUT") and os.getenv("JIRA_TIMEOUT", "").isdigit():
+            timeout = int(os.getenv("JIRA_TIMEOUT", "75"))
+        return {
+            "projects_filter": os.getenv("JIRA_PROJECTS_FILTER"),
+            # Internal-only projects: server-side guard forcing
+            # jira_add_comment/jira_edit_comment to internal comments for
+            # these JSM project keys. Unset/empty = no-op.
+            "internal_only_projects": _parse_internal_only_projects(
+                os.getenv("JIRA_INTERNAL_ONLY_PROJECTS")
+            ),
+            "disable_jira_markup_translation": markup_translation_disabled(),
+            "timeout": timeout,
+            "sla_config": None,
+        }
+
     @property
     def is_cloud(self) -> bool:
         """Check if this is a cloud instance.
@@ -200,6 +240,9 @@ class JiraConfig:
             True if this is a cloud instance (atlassian.net), False otherwise.
             Localhost URLs are always considered non-cloud (Server/Data Center).
         """
+        if self.uses_cloud_gateway:
+            return True
+
         # OAuth with cloud_id uses api.atlassian.com which is always Cloud
         if (
             self.auth_type == "oauth"
@@ -222,6 +265,38 @@ class JiraConfig:
         return is_atlassian_cloud_url(self.url) if self.url else False
 
     @property
+    def uses_cloud_gateway(self) -> bool:
+        """Check if Basic auth requests go through the Atlassian API gateway.
+
+        Scoped API tokens only work there. Other auth types ignore ``cloud_id``
+        (OAuth has its own), and so does a Server/Data Center URL, which can
+        share ``ATLASSIAN_CLOUD_ID`` with a Cloud service.
+
+        Returns:
+            True for Basic auth with a Cloud ID, unless ``url`` is a
+            Server/Data Center instance.
+        """
+        return (
+            self.auth_type == "basic"
+            and bool(self.cloud_id)
+            and (not self.url or is_atlassian_cloud_url(self.url))
+        )
+
+    @property
+    def api_url(self) -> str:
+        """Get the base URL for API requests that do not use OAuth.
+
+        ``url`` stays the site URL for browser links. It is empty when only a
+        Cloud ID is configured.
+
+        Returns:
+            The gateway URL when ``uses_cloud_gateway``, otherwise ``url``.
+        """
+        if self.uses_cloud_gateway:
+            return f"https://api.atlassian.com/ex/jira/{self.cloud_id}"
+        return self.url
+
+    @property
     def verify_ssl(self) -> bool:
         """Compatibility property for old code.
 
@@ -241,8 +316,11 @@ class JiraConfig:
             ValueError: If required environment variables are missing or invalid
         """
         url = os.getenv("JIRA_URL")
+        # A Cloud ID can replace the URL: requests then use the API gateway.
+        cloud_id = get_cloud_id_from_env("jira")
         if (
             not url
+            and not cloud_id
             and not os.getenv("ATLASSIAN_OAUTH_ENABLE")
             and not is_env_truthy("ATLASSIAN_EXTERNAL_AUTH_ENABLE")
         ):
@@ -264,7 +342,7 @@ class JiraConfig:
         auth_type = None
 
         # Use the shared utility function directly
-        is_cloud = is_atlassian_cloud_url(url) if url else False
+        is_cloud = is_atlassian_cloud_url(url) if url else bool(cloud_id)
 
         # External auth passthrough mode — no credentials needed
         if (
@@ -302,7 +380,6 @@ class JiraConfig:
             # Server/DC: PAT takes priority over OAuth (fixes #824)
             if personal_token:
                 if oauth_config:
-                    logger = logging.getLogger("mcp-atlassian.jira.config")
                     logger.warning(
                         "Both PAT and OAuth configured for Server/DC. Using PAT."
                     )
@@ -327,16 +404,6 @@ class JiraConfig:
         # SSL verification (for Server/DC)
         ssl_verify = is_env_ssl_verify("JIRA_SSL_VERIFY")
 
-        # Get the projects filter if provided
-        projects_filter = os.getenv("JIRA_PROJECTS_FILTER")
-
-        # Internal-only projects: server-side guard forcing
-        # jira_add_comment/jira_edit_comment to internal (non-customer-visible)
-        # comments for these JSM project keys. Unset/empty = no-op.
-        internal_only_projects = _parse_internal_only_projects(
-            os.getenv("JIRA_INTERNAL_ONLY_PROJECTS")
-        )
-
         # Proxy settings
         proxy_settings = get_proxy_settings_from_env("JIRA")
 
@@ -344,20 +411,10 @@ class JiraConfig:
         custom_headers = get_custom_headers("JIRA_CUSTOM_HEADERS")
         passthrough_headers = get_header_names("JIRA_PASSTHROUGH_HEADERS")
 
-        # Markup translation setting
-        disable_jira_markup_translation = (
-            os.getenv("DISABLE_JIRA_MARKUP_TRANSLATION", "false").lower() == "true"
-        )
-
         # Client certificate settings
         client_cert = os.getenv("JIRA_CLIENT_CERT")
         client_key = os.getenv("JIRA_CLIENT_KEY")
         client_key_password = os.getenv("JIRA_CLIENT_KEY_PASSWORD")
-
-        # Timeout setting
-        timeout = 75  # Default timeout
-        if os.getenv("JIRA_TIMEOUT") and os.getenv("JIRA_TIMEOUT", "").isdigit():
-            timeout = int(os.getenv("JIRA_TIMEOUT", "75"))
 
         return cls(
             url=url or "",
@@ -367,7 +424,6 @@ class JiraConfig:
             personal_token=personal_token,
             oauth_config=oauth_config,
             ssl_verify=ssl_verify,
-            projects_filter=projects_filter,
             http_proxy=proxy_settings["http_proxy"],
             https_proxy=proxy_settings["https_proxy"],
             no_proxy=proxy_settings["no_proxy"],
@@ -376,12 +432,11 @@ class JiraConfig:
             proxy_wpad_url=proxy_settings["proxy_wpad_url"],
             custom_headers=custom_headers,
             passthrough_headers=passthrough_headers,
-            disable_jira_markup_translation=disable_jira_markup_translation,
             client_cert=client_cert,
             client_key=client_key,
             client_key_password=client_key_password,
-            timeout=timeout,
-            internal_only_projects=internal_only_projects,
+            cloud_id=cloud_id,
+            **cls.operator_policy_from_env(),
         )
 
     def is_auth_configured(self) -> bool:
@@ -390,7 +445,6 @@ class JiraConfig:
         Returns:
             bool: True if authentication is fully configured, False otherwise.
         """
-        logger = logging.getLogger("mcp-atlassian.jira.config")
         if self.auth_type == "oauth":
             if self.oauth_config:
                 # Minimal OAuth (user-provided tokens mode)

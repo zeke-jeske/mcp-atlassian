@@ -5,6 +5,9 @@ import re
 from typing import Any
 from urllib.parse import quote
 
+from atlassian.errors import ApiValueError
+from requests import HTTPError
+
 from ..models.confluence import (
     ConfluencePage,
     ConfluenceSearchResult,
@@ -15,10 +18,17 @@ from ..models.confluence.common import ConfluenceUser
 from ..models.confluence.search import get_search_result_identifier
 from ..utils.decorators import handle_atlassian_api_errors
 from ..utils.pagination import clamp_limit
+from ..utils.query_scope import and_scope_clause
 from .client import ConfluenceClient
 from .utils import quote_cql_identifier_if_needed
 
 logger = logging.getLogger("mcp-atlassian")
+
+
+def _html_document(value: object) -> bool:
+    return isinstance(value, str) and value.lstrip()[:16].lower().startswith(
+        ("<html", "<!doctype html")
+    )
 
 
 class SearchMixin(ConfluenceClient):
@@ -34,16 +44,9 @@ class SearchMixin(ConfluenceClient):
         space_query = " OR ".join(
             [f"space = {quote_cql_identifier_if_needed(space)}" for space in spaces]
         )
-        if not cql:
-            return space_query
-        # Extract a trailing ORDER BY so the AND does not produce invalid CQL.
-        order_match = re.search(r"\s+(ORDER\s+BY\s+.*)$", cql, re.IGNORECASE)
-        if order_match:
-            order_clause = order_match.group(1)
-            cql_without_order = cql[: order_match.start()]
-            cql = f"({cql_without_order}) AND ({space_query}) {order_clause}"
-        else:
-            cql = f"({cql}) AND ({space_query})"
+        # The caller's CQL is validated as one balanced expression first, so a
+        # stray `)` cannot close the wrapper and OR around the allowlist.
+        cql = and_scope_clause(cql, space_query, "CQL")
         logger.info(f"Applied spaces filter to query: {cql}")
         return cql
 
@@ -83,6 +86,49 @@ class SearchMixin(ConfluenceClient):
             raise ValueError(error)
         return response
 
+    def _query_content(self, cql: str, limit: int) -> dict[str, Any]:
+        """Recover from a Cloud search endpoint returning an HTML error page."""
+        try:
+            # /rest/api/search needs the "content." prefix on both expansions;
+            # a bare "history,version" is silently ignored.
+            data = self.confluence.cql(
+                cql=cql, limit=limit, expand="content.history,content.version"
+            )
+        except (ApiValueError, HTTPError) as exc:
+            # The SDK wraps HTTP 400 in ApiValueError.
+            failure = exc.reason if isinstance(exc, ApiValueError) else exc
+            response = failure.response if isinstance(failure, HTTPError) else None
+            if (
+                not self.config.is_cloud
+                or response is None
+                or response.status_code != 400
+            ):
+                raise
+            mime = response.headers.get("Content-Type", "").partition(";")[0]
+            if mime.strip().lower() != "text/html" and not _html_document(
+                response.text
+            ):
+                raise
+        else:
+            if not self.config.is_cloud or not _html_document(data):
+                return self._validate_search_response(data, "search")
+
+        # Reuse the already scoped query. Content search returns flat records.
+        fallback = self._validate_search_response(
+            self.confluence.get(
+                f"{self._v1_rest_base_url()}/rest/api/content/search",
+                absolute=True,
+                params={"cql": cql, "expand": "history,version", "limit": limit},
+            ),
+            "content search",
+        )
+        items = []
+        for row in fallback["results"]:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid content search result")
+            items.append({"content": row, "excerpt": row.get("excerpt", "")})
+        return {**fallback, "results": items}
+
     @handle_atlassian_api_errors("Confluence API")
     def search(
         self, cql: str, limit: int = 10, spaces_filter: str | None = None
@@ -114,18 +160,7 @@ class SearchMixin(ConfluenceClient):
             if filter_str:
                 cql = self._and_spaces_filter(cql, filter_str)
 
-        # Execute the CQL search query. Expand content.history and
-        # content.version so each result carries created/updated/author and
-        # version metadata; on the /rest/api/search endpoint these nested
-        # properties require the "content." prefix (a bare "history,version"
-        # is silently ignored).
-        results = self.confluence.cql(
-            cql=cql, limit=limit, expand="content.history,content.version"
-        )
-
-        # Surface malformed responses (missing "results") as errors while
-        # allowing a genuine "results": [] to return an empty list.
-        self._validate_search_response(results, "search")
+        results = self._query_content(cql, limit)
 
         # Convert the response to a search result model
         search_result = ConfluenceSearchResult.from_api_response(
@@ -143,7 +178,9 @@ class SearchMixin(ConfluenceClient):
                 if get_search_result_identifier(result_item) == page.id:
                     excerpt = result_item.get("excerpt", "")
                     if excerpt:
-                        # Process the excerpt as HTML content
+                        # A truncated excerpt can contain half of a UTF-16
+                        # pair. Remove surrogate code points before HTML parsing.
+                        excerpt = re.sub(r"[\ud800-\udfff]", "", excerpt)
                         space_key = page.space.key if page.space else ""
                         _, processed_markdown = self.preprocessor.process_html_content(
                             excerpt,
@@ -247,6 +284,8 @@ class SearchMixin(ConfluenceClient):
                         user.is_active = True
                     result = ConfluenceUserSearchResult(
                         user=user,
+                        username=username or None,
+                        user_key=member.get("userKey"),
                         title=display,
                         entity_type="user",
                     )

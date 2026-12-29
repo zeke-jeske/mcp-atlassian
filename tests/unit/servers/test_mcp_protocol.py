@@ -3,10 +3,10 @@
 import json
 import logging
 import os
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastmcp import Context
+from fastmcp import Client, Context, FastMCP
 from fastmcp.tools import Tool as FastMCPTool
 from mcp.types import Tool as MCPTool
 from starlette.applications import Starlette
@@ -545,6 +545,29 @@ class TestMCPProtocolIntegration:
             # Assert no tools are available when services not configured
             assert len(tools) == 0
 
+    async def test_deferred_credentials_keep_service_tools_listed(
+        self, atlassian_mcp_server
+    ) -> None:
+        """A viable deferred credential makes that service available for listing."""
+        app_context = MainAppContext(
+            full_jira_config=None,
+            full_confluence_config=None,
+            has_deferred_jira_auth=True,
+        )
+        tool = MagicMock(spec=FastMCPTool)
+        tool.tags = {"jira", "read"}
+        filter_context = {
+            "read_only": False,
+            "enabled_tools_filter": None,
+            "enabled_toolsets_filter": None,
+            "app_lifespan_state": app_context,
+            "header_based_services": {"jira": False, "confluence": False},
+        }
+
+        assert atlassian_mcp_server._is_tool_enabled(
+            "jira_get_issue", tool, filter_context
+        )
+
     async def test_middleware_oauth_token_processing(self):
         """Test UserTokenMiddleware OAuth token extraction and processing."""
         # Create mock mcp_server with get_streamable_http_path
@@ -599,6 +622,70 @@ class TestMCPProtocolIntegration:
         assert captured_state.get("user_atlassian_auth_type") == "oauth"
         assert captured_state.get("user_atlassian_email") is None
         assert response_started["status"] == 200
+
+    def test_middleware_closes_fetcher_cached_on_request_state(self):
+        """A fetcher cached on request.state is closed after the response."""
+        fetcher = MagicMock()
+        seen = {}
+
+        async def endpoint(request):
+            # Mirrors get_jira_fetcher() caching the per-request fetcher.
+            request.state.jira_fetcher = fetcher
+            seen["fetcher"] = request.state.jira_fetcher
+            return PlainTextResponse("ok")
+
+        app = Starlette(routes=[Route("/mcp", endpoint, methods=["POST"])])
+        client = TestClient(UserTokenMiddleware(app, mcp_server_ref=None))
+
+        response = client.post("/mcp")
+
+        assert response.status_code == 200
+        assert seen["fetcher"] is fetcher
+        fetcher.close.assert_called_once()
+
+    async def test_middleware_closes_request_fetchers(self):
+        """UserTokenMiddleware closes request-scoped fetchers after the response."""
+        mcp_server = MagicMock(spec=AtlassianMCP)
+        mcp_server.get_streamable_http_path.return_value = "/mcp"
+
+        jira_fetcher = MagicMock()
+        confluence_fetcher = MagicMock()
+
+        async def mock_app(scope, receive, send):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b'{"status":"ok"}'})
+
+        middleware = UserTokenMiddleware(mock_app, mcp_server_ref=mcp_server)
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": [(b"authorization", b"Bearer test-oauth-token-12345")],
+            "state": {
+                "jira_fetcher": jira_fetcher,
+                "confluence_fetcher": confluence_fetcher,
+            },
+        }
+
+        async def receive():
+            return {"type": "http.request", "body": b""}
+
+        async def send(message):
+            del message
+
+        await middleware(scope, receive, send)
+
+        jira_fetcher.close.assert_called_once()
+        confluence_fetcher.close.assert_called_once()
+        assert "jira_fetcher" not in scope["state"]
+        assert "confluence_fetcher" not in scope["state"]
 
     async def test_middleware_pat_token_processing(self):
         """Test UserTokenMiddleware PAT token extraction and processing."""
@@ -805,16 +892,24 @@ class TestMCPProtocolIntegration:
             # Mock tool implementations
             import anyio
 
+            pages_done = anyio.Event()
+            pages_left = 2
+
             async def mock_jira_get_issue(ctx: Context, issue_key: str):
                 execution_order.append(f"jira_get_issue_{issue_key}_start")
-                await anyio.sleep(0.1)  # Simulate API call
+                with anyio.fail_after(5):
+                    await pages_done.wait()
                 execution_order.append(f"jira_get_issue_{issue_key}_end")
                 return json.dumps({"key": issue_key, "summary": f"Issue {issue_key}"})
 
             async def mock_confluence_get_page(ctx: Context, page_id: str):
+                nonlocal pages_left
                 execution_order.append(f"confluence_get_page_{page_id}_start")
-                await anyio.sleep(0.05)  # Simulate API call (faster)
+                await anyio.lowlevel.checkpoint()
                 execution_order.append(f"confluence_get_page_{page_id}_end")
+                pages_left -= 1
+                if not pages_left:
+                    pages_done.set()
                 return json.dumps({"id": page_id, "title": f"Page {page_id}"})
 
             # Mock request context
@@ -929,6 +1024,202 @@ class TestMCPProtocolIntegration:
                     assert app_context.full_confluence_config == conf_config
                     assert app_context.read_only is False
                     assert app_context.enabled_tools is None
+
+    @pytest.mark.parametrize("token_suffix", ["", "_COMMAND"])
+    async def test_startup_with_cloud_id_and_no_site_urls(
+        self, token_suffix: str
+    ) -> None:
+        """Both services start from a Cloud ID, with a static or deferred token."""
+        env = {"ATLASSIAN_CLOUD_ID": "cloud-1"}
+        for service in ("JIRA", "CONFLUENCE"):
+            env[f"{service}_USERNAME"] = "bot@example.com"
+            env[f"{service}_API_TOKEN{token_suffix}"] = "get-token"
+        with (
+            MockEnvironment.clean_env(),
+            patch.dict(os.environ, env),
+            patch.object(FastMCP, "run_stdio_async") as run_stdio,
+        ):
+            await AtlassianMCP(name="Test").run_stdio_async()
+            run_stdio.assert_awaited_once()
+            async with main_lifespan(MagicMock()) as context:
+                app_context = context["app_lifespan_context"]
+
+        deferred = bool(token_suffix)
+        assert app_context.has_deferred_jira_auth is deferred
+        assert app_context.has_deferred_confluence_auth is deferred
+        for config, service in (
+            (app_context.full_jira_config, "jira"),
+            (app_context.full_confluence_config, "confluence"),
+        ):
+            if deferred:
+                assert config is None
+            else:
+                assert config.url == ""
+                assert f"/ex/{service}/cloud-1" in config.api_url
+
+    async def test_client_is_told_about_a_partly_configured_service(self) -> None:
+        """The instructions name the skipped service and settings, not values."""
+        env = {
+            "CONFLUENCE_URL": "https://test.atlassian.net/wiki",
+            "CONFLUENCE_USERNAME": "test@example.com",
+            "CONFLUENCE_API_TOKEN": "confluence-secret",
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_API_TOKEN": "jira-secret",
+        }
+        app = AtlassianMCP("Test MCP", instructions="Be nice.", lifespan=main_lifespan)
+        with MockEnvironment.clean_env(), patch.dict(os.environ, env):
+            async with Client(app) as client:
+                instructions = client.initialize_result.instructions
+
+        assert instructions.startswith("Be nice.\n\nJira was skipped")
+        assert "Missing: JIRA_USERNAME." in instructions
+        for text in ("Confluence", "secret", "test@example.com", "atlassian.net"):
+            assert text not in instructions
+        assert app.instructions == "Be nice."
+
+    async def test_client_is_not_told_about_an_unset_service(self) -> None:
+        """Leaving a whole service out is a valid setup."""
+        env = {
+            "CONFLUENCE_URL": "https://test.atlassian.net/wiki",
+            "CONFLUENCE_USERNAME": "test@example.com",
+            "CONFLUENCE_API_TOKEN": "confluence-secret",
+        }
+        app = AtlassianMCP("Test MCP", lifespan=main_lifespan)
+        with MockEnvironment.clean_env(), patch.dict(os.environ, env):
+            async with Client(app) as client:
+                assert client.initialize_result.instructions is None
+
+    async def test_url_alone_is_reported_on_stdio_only(self) -> None:
+        """HTTP clients can send credentials later, stdio clients cannot."""
+        env = {
+            "CONFLUENCE_URL": "https://confluence.example.com",
+            "CONFLUENCE_PERSONAL_TOKEN": "confluence-secret",
+            "JIRA_URL": "https://jira.example.com",
+        }
+        app = AtlassianMCP("Test MCP", lifespan=main_lifespan)
+        with MockEnvironment.clean_env(), patch.dict(os.environ, env):
+            async with Client(app) as client:
+                assert client.initialize_result.instructions is None
+
+            with patch.object(FastMCP, "run_stdio_async", new_callable=AsyncMock):
+                await app.run_stdio_async()
+            async with Client(app) as client:
+                instructions = client.initialize_result.instructions
+                assert "Missing: JIRA_PERSONAL_TOKEN." in instructions
+
+    async def test_lifespan_defers_command_without_executing_it(self) -> None:
+        """Startup exposes Jira tools but leaves the secret command untouched."""
+        env = {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test@example.com",
+            "JIRA_API_TOKEN_COMMAND": "get-jira-token",
+        }
+        with (
+            MockEnvironment.clean_env(),
+            patch.dict(os.environ, env),
+            patch(
+                "mcp_atlassian.utils.credential_command.subprocess.run"
+            ) as run_command,
+        ):
+            app = MagicMock()
+            async with main_lifespan(app) as context:
+                app_context = context["app_lifespan_context"]
+                assert app_context.full_jira_config is None
+                assert app_context.has_deferred_jira_auth is True
+                assert app_context.has_deferred_confluence_auth is False
+
+        run_command.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("service", "url_var", "username_var", "api_token_var", "command_var"),
+        [
+            (
+                "jira",
+                "JIRA_URL",
+                "JIRA_USERNAME",
+                "JIRA_API_TOKEN",
+                "JIRA_PERSONAL_TOKEN_COMMAND",
+            ),
+            (
+                "confluence",
+                "CONFLUENCE_URL",
+                "CONFLUENCE_USERNAME",
+                "CONFLUENCE_API_TOKEN",
+                "CONFLUENCE_PERSONAL_TOKEN_COMMAND",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("loaded_auth_type", ["basic", "oauth"])
+    async def test_lifespan_deferred_pat_priority(
+        self,
+        service: str,
+        url_var: str,
+        username_var: str,
+        api_token_var: str,
+        command_var: str,
+        loaded_auth_type: str,
+    ) -> None:
+        """A deferred Server/DC PAT keeps the precedence a static one would have."""
+        env = {
+            url_var: f"https://{service}.example.com",
+            username_var: "test@example.com",
+            api_token_var: "static-basic-token",
+            command_var: f"get-{service}-pat",
+        }
+        if loaded_auth_type == "oauth":
+            env.update(
+                {
+                    "ATLASSIAN_OAUTH_CLIENT_ID": "client-id",
+                    "ATLASSIAN_OAUTH_CLIENT_SECRET": "client-secret",
+                    "ATLASSIAN_OAUTH_REDIRECT_URI": "http://localhost/callback",
+                    "ATLASSIAN_OAUTH_SCOPE": "read",
+                }
+            )
+        with (
+            MockEnvironment.clean_env(),
+            patch.dict(os.environ, env),
+            patch(
+                "mcp_atlassian.utils.credential_command.subprocess.run"
+            ) as run_command,
+        ):
+            app = MagicMock()
+            async with main_lifespan(app) as context:
+                app_context = context["app_lifespan_context"]
+                # The eager config stays available for URL/SSL inheritance.
+                loaded_config = getattr(app_context, f"full_{service}_config")
+                assert loaded_config is not None
+                assert loaded_config.auth_type == loaded_auth_type
+                assert getattr(app_context, f"has_deferred_{service}_auth") is True
+
+        run_command.assert_not_called()
+
+    async def test_lifespan_cloud_oauth_ignores_api_token_command(self) -> None:
+        """Cloud OAuth outranks a deferred API token, so no command is queued."""
+        env = {
+            "JIRA_URL": "https://test.atlassian.net",
+            "JIRA_USERNAME": "test@example.com",
+            "JIRA_API_TOKEN_COMMAND": "get-jira-token",
+            "ATLASSIAN_OAUTH_CLIENT_ID": "client-id",
+            "ATLASSIAN_OAUTH_CLIENT_SECRET": "client-secret",
+            "ATLASSIAN_OAUTH_REDIRECT_URI": "http://localhost:8080/callback",
+            "ATLASSIAN_OAUTH_SCOPE": "read:jira-work",
+            "ATLASSIAN_OAUTH_CLOUD_ID": "cloud-id",
+        }
+        with (
+            MockEnvironment.clean_env(),
+            patch.dict(os.environ, env),
+            patch(
+                "mcp_atlassian.utils.credential_command.subprocess.run"
+            ) as run_command,
+        ):
+            app = MagicMock()
+            async with main_lifespan(app) as context:
+                app_context = context["app_lifespan_context"]
+                assert app_context.full_jira_config is not None
+                assert app_context.full_jira_config.auth_type == "oauth"
+                assert app_context.has_deferred_jira_auth is False
+
+        run_command.assert_not_called()
 
     async def test_lifespan_with_partial_configuration(self):
         """Test lifespan with only Jira configured."""
